@@ -1,2588 +1,750 @@
+"""Desktop editor for reviewing Python source with static diagnostics."""
+
+import argparse
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO, StringIO
+import codecs
+import keyword
 import os
-import sys
+from pathlib import Path
+import tempfile
+from time import perf_counter
 import tkinter as tk
-import tkinter.ttk as ttk
-import time
-from collections import Counter
-from tkinter.filedialog import askopenfilename, re
+from tkinter import filedialog, font, messagebox, ttk
+import tokenize
 
-import numpy as np
-
+from analyzer import analyze
 import ILEDMMP_support
 
 
-def vp_start_gui():
-    '''Starting point when module is the main routine.'''
-    global val, w, root
-    root = tk.Tk()
-    top = Toplevel (root)
-    ILEDMMP_support.init(root, top)
-    root.mainloop()
+TITLE = "Python Logic Analyzer"
+FILE_TYPES = (("Python files", "*.py *.pyw"), ("All files", "*"))
+FILTERS = {"All severities": None, "Errors": "error", "Warnings": "warning", "Info": "info"}
+SEVERITIES = {"error": "Error", "warning": "Warning", "info": "Info"}
+EXAMPLE = """items = [10, 20]
+print(items[2])
 
-w = None
-def create_Toplevel(root, *args, **kwargs):
-    '''Starting point when module is imported by another program.'''
-    global w, w_win, rt
-    rt = root
-    w = tk.Toplevel (root)
-    top = Toplevel (w)
-    ILEDMMP_support.init(w, top, *args, **kwargs)
-    return (w, top)
+def ratio():
+    unused = 5
+    return 10 / 0
+"""
 
-def destroy_Toplevel():
-    global w
-    w.destroy()
-    w = None
+BACKGROUND = "#EFF4FF"
+PANEL = "#FFFFFF"
+TEXT = "#182239"
+MUTED = "#4C5D76"
+BORDER = "#D6D9E7"
+PRIMARY = "#4338CA"
+PRIMARY_HOVER = "#3730A3"
+SELECTED = "#E3DFFF"
+SOFT = "#F8F9FF"
+SEVERITY_COLORS = {"error": "#A71922", "warning": "#92400E", "info": "#325AA5"}
+LINE_HIGHLIGHTS = {"error": "#FEF2F2", "warning": "#FFF7E5", "info": "#E5EEFF"}
+TOKEN_COLORS = {
+    "keyword": PRIMARY,
+    "string": "#17664C",
+    "number": "#92400E",
+    "comment": "#53657C",
+}
+
+
+def read_source(path):
+    data = path.read_bytes()
+    encoding, _ = tokenize.detect_encoding(BytesIO(data).readline)
+    source = data.decode(encoding)
+    crlf = source.count("\r\n")
+    endings = {"\r\n": crlf, "\n": source.count("\n") - crlf, "\r": source.count("\r") - crlf}
+    newline = max(endings, key=endings.get) if any(endings.values()) else "\n"
+    source = source.replace("\r\n", "\n").replace("\r", "\n")
+    return source, encoding, newline
+
+
+def write_source(path, source, newline, keep_bom):
+    first_lines = StringIO(source)
+    header = (first_lines.readline() + first_lines.readline()).encode("utf-8")
+    if keep_bom:
+        header = codecs.BOM_UTF8 + header
+    encoding, _ = tokenize.detect_encoding(BytesIO(header).readline)
+    data = source.replace("\n", newline).encode(encoding)
+
+    destination = path.resolve()
+    old_mode = destination.stat().st_mode if os.name != "nt" and destination.exists() else None
+    output = tempfile.NamedTemporaryFile(dir=destination.parent, delete=False)
+    temporary = Path(output.name)
+    try:
+        with output:
+            output.write(data)
+        if old_mode is not None:
+            temporary.chmod(old_mode)
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return encoding
+
+
+def inspect_source(source, filename):
+    """Collect diagnostics and editor token positions on the worker thread."""
+    started = perf_counter()
+    findings = analyze(source, filename)
+    tokens = defaultdict(list)
+    if len(source) <= 200_000:
+        try:
+            for token in tokenize.generate_tokens(StringIO(source).readline):
+                if token.type == tokenize.NAME and keyword.iskeyword(token.string):
+                    tag = "keyword"
+                elif token.type == tokenize.STRING or tokenize.tok_name[token.type].startswith("FSTRING"):
+                    tag = "string"
+                elif token.type == tokenize.NUMBER:
+                    tag = "number"
+                elif token.type == tokenize.COMMENT:
+                    tag = "comment"
+                else:
+                    continue
+                tokens[tag].extend((token.start, token.end))
+        except (tokenize.TokenError, SyntaxError):
+            pass
+    return findings, tokens, perf_counter() - started
 
 
 class Toplevel:
-    def __init__(self, top=None):
-        '''This class configures and populates the toplevel window.
-           top is the toplevel containing window.'''
-        _bgcolor = '#d9d9d9'  # X11 color: 'gray85'
-        _fgcolor = '#000000'  # X11 color: 'black'
-        _compcolor = '#d9d9d9' # X11 color: 'gray85'
-        _ana1color = '#d9d9d9' # X11 color: 'gray85'
-        _ana2color = '#ececec' # Closest X11 color: 'gray92'
-        self.style = ttk.Style()
-        if sys.platform == "win32":
-            self.style.theme_use('winnative')
-        self.style.configure('.',background=_bgcolor)
-        self.style.configure('.',foreground=_fgcolor)
-        self.style.configure('.',font="TkDefaultFont")
-        self.style.map('.',background=
-            [('selected', _compcolor), ('active',_ana2color)])
+    def __init__(self, top):
+        self.top = top
+        self.path = None
+        self.encoding = "utf-8"
+        self.newline = "\n"
+        self.indent_unit = "    "
+        self.saved_source = ""
+        self.dirty = False
 
-        top.geometry("1366x685+1+30")
-        top.title("Intelligent Logical Error Detection and Mitigation Model for Python")
-        top.configure(background="#d9d9d9")
-        top.configure(highlightbackground="#d9d9d9")
-        top.configure(highlightcolor="black")
+        self.revision = 0
+        self.pending = None
+        self.poll_id = None
+        self.debounce_id = None
+        self.gutter_id = None
+        self.sash_initialized = False
+        self.executor = ThreadPoolExecutor(max_workers=1)
+        self.findings = None
+        self.analysis_message = "Open a Python file or paste code to begin."
+        self.visible_findings = {}
 
-        def newFile():
-            if os.path.exists("sentencesword"):
-                os.remove("sentencesword")
-            self.file = None
-            self.Entry1.delete(0, 'end')
-            self.Text1.delete(1.0, tk.END)
-            self.Text2.delete(1.0, tk.END)
-            self.Text3.delete(1.0, tk.END)
-            self.Text4.delete(1.0, tk.END)
-            self.Text5.delete(1.0, tk.END)
-            self.Text6.delete(1.0, tk.END)
-            self.Text7.delete(1.0, tk.END)
-            self.Text8.delete(1.0, tk.END)
-            self.Text9.delete(1.0, tk.END)
-            self.Text10.delete(1.0, tk.END)
+        self.document_label = tk.StringVar(master=top)
+        self.live = tk.BooleanVar(master=top, value=True)
+        self.filter = tk.StringVar(master=top, value="All severities")
+        self.summary = tk.StringVar(master=top)
+        self.detail_heading = tk.StringVar(master=top, value="Finding details")
+        self.status = tk.StringVar(master=top, value="Ready")
+        self.cursor = tk.StringVar(master=top, value="Ln 1, Col 1")
 
+        self._configure_style()
+        self._build()
+        self._bind_commands()
+        self._update_document_label()
+        top.protocol("WM_DELETE_WINDOW", self.close)
+        top.bind("<Destroy>", self._on_destroy, add="+")
+        self.editor.focus_set()
 
-        def openFile():
-            if os.path.exists("sentencesword"):
-                os.remove("sentencesword")
-            self.Entry1.delete(0, 'end')
-            self.Text1.delete(1.0, tk.END)
-            self.Text2.delete(1.0, tk.END)
-            self.Text3.delete(1.0, tk.END)
-            self.Text4.delete(1.0, tk.END)
-            self.Text5.delete(1.0, tk.END)
-            self.Text6.delete(1.0, tk.END)
-            self.Text7.delete(1.0, tk.END)
-            self.Text8.delete(1.0, tk.END)
-            self.Text9.delete(1.0, tk.END)
-            self.Text10.delete(1.0, tk.END)
-            self.file = askopenfilename(defaultextension=".py", filetypes=[("Python", "*.py")])
-            if self.file == "":
+    def _configure_style(self):
+        top = self.top
+        width = min(1160, top.winfo_screenwidth() - 40)
+        height = min(720, top.winfo_screenheight() - 100)
+        top.geometry(f"{width}x{height}")
+        top.minsize(830, 500)
+        top.configure(background=BACKGROUND)
 
-                # no file to open
-                self.file = None
+        self.ui_font = font.nametofont("TkDefaultFont", root=top)
+        self.code_font = font.nametofont("TkFixedFont", root=top).copy()
+        self.code_font.configure(size=11)
+        self.title_font = self.ui_font.copy()
+        self.title_font.configure(size=17, weight="bold")
+        self.heading_font = self.ui_font.copy()
+        self.heading_font.configure(size=11, weight="bold")
+
+        style = ttk.Style(top)
+        style.theme_use("clam")
+        style.configure(".", font=self.ui_font, foreground=TEXT, background=PANEL)
+        style.configure("Workspace.TFrame", background=BACKGROUND)
+        style.configure("Panel.TFrame", background=PANEL)
+        style.configure("Workspace.TLabel", background=BACKGROUND, foreground=MUTED)
+        style.configure("Title.TLabel", font=self.title_font)
+        style.configure("Heading.TLabel", font=self.heading_font)
+        style.configure("Muted.TLabel", foreground=MUTED)
+        style.configure("TButton", background=PANEL, bordercolor=BORDER, padding=(12, 6))
+        style.map("TButton", background=[("active", SOFT)], bordercolor=[("focus", PRIMARY)])
+        style.configure(
+            "Primary.TButton", foreground=PANEL, background=PRIMARY, bordercolor=PRIMARY,
+            lightcolor=PRIMARY, darkcolor=PRIMARY, focuscolor=PANEL, padding=(15, 6)
+        )
+        style.map("Primary.TButton", background=[("active", PRIMARY_HOVER), ("pressed", PRIMARY_HOVER)])
+        style.configure("TCheckbutton", background=PANEL, indicatorcolor=PANEL)
+        style.map("TCheckbutton", indicatorcolor=[("selected", PRIMARY)])
+        style.configure("TCombobox", padding=4, fieldbackground=PANEL, bordercolor=BORDER)
+        style.map("TCombobox", fieldbackground=[("readonly", PANEL)], foreground=[("readonly", TEXT)])
+        style.configure("TPanedwindow", background=BACKGROUND)
+        style.configure("Treeview", rowheight=self.ui_font.metrics("linespace") + 14, bordercolor=BORDER)
+        style.configure("Treeview.Heading", background=SOFT, foreground=MUTED, padding=(6, 6))
+        style.map("Treeview", background=[("selected", SELECTED)], foreground=[("selected", TEXT)])
+        style.configure("Vertical.TScrollbar", background=BORDER, troughcolor=SOFT, bordercolor=SOFT)
+        style.configure("Horizontal.TScrollbar", background=BORDER, troughcolor=SOFT, bordercolor=SOFT)
+
+    def _build(self):
+        top = self.top
+        top.columnconfigure(0, weight=1)
+        top.rowconfigure(1, weight=1)
+
+        menu = tk.Menu(top)
+        file_menu = tk.Menu(menu, tearoff=False)
+        file_menu.add_command(label="New", accelerator="Ctrl+N", command=self.new)
+        file_menu.add_command(label="Open…", accelerator="Ctrl+O", command=self.open)
+        file_menu.add_command(label="Save", accelerator="Ctrl+S", command=self.save)
+        file_menu.add_command(label="Save As…", accelerator="Ctrl+Shift+S", command=self.save_as)
+        file_menu.add_separator()
+        file_menu.add_command(label="Load Example", command=self.load_example)
+        file_menu.add_separator()
+        file_menu.add_command(label="Exit", command=self.close)
+        menu.add_cascade(label="File", menu=file_menu)
+        top.configure(menu=menu)
+
+        toolbar = ttk.Frame(top, style="Panel.TFrame", padding=(20, 12))
+        toolbar.grid(row=0, column=0, sticky="ew")
+        toolbar.columnconfigure(0, weight=1)
+        ttk.Label(toolbar, text=TITLE, style="Title.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Button(toolbar, text="Open…", command=self.open).grid(row=0, column=1, padx=(12, 0))
+        ttk.Button(toolbar, text="Save", command=self.save).grid(row=0, column=2, padx=(12, 0))
+        ttk.Button(toolbar, text="Analyze", command=self.run_analysis, style="Primary.TButton").grid(
+            row=0, column=3, padx=(12, 0)
+        )
+
+        self.panes = ttk.Panedwindow(top, orient="horizontal")
+        self.panes.grid(row=1, column=0, sticky="nsew", padx=16, pady=(16, 0))
+        self.panes.bind("<Configure>", self._limit_sash)
+        self.panes.bind("<ButtonRelease-1>", self._limit_sash)
+        self._build_editor()
+        self._build_results()
+
+        footer = ttk.Frame(top, style="Workspace.TFrame", padding=(20, 7))
+        footer.grid(row=2, column=0, sticky="ew")
+        footer.columnconfigure(0, weight=1)
+        ttk.Label(footer, textvariable=self.status, style="Workspace.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(footer, textvariable=self.cursor, style="Workspace.TLabel").grid(row=0, column=1, sticky="e")
+
+    def _build_editor(self):
+        panel = ttk.Frame(self.panes, style="Panel.TFrame")
+        self.panes.add(panel, weight=5)
+        panel.columnconfigure(0, weight=1)
+        panel.rowconfigure(1, weight=1)
+
+        header = ttk.Frame(panel, style="Panel.TFrame", padding=(14, 11))
+        header.grid(row=0, column=0, sticky="ew")
+        header.columnconfigure(0, weight=1)
+        ttk.Label(header, textvariable=self.document_label, style="Heading.TLabel", width=1).grid(
+            row=0, column=0, sticky="ew", padx=(0, 8)
+        )
+        ttk.Checkbutton(header, text="Check as you type", variable=self.live, command=self._toggle_live).grid(
+            row=0, column=1, sticky="e"
+        )
+
+        body = ttk.Frame(panel, style="Panel.TFrame")
+        body.grid(row=1, column=0, sticky="nsew")
+        body.columnconfigure(1, weight=1)
+        body.rowconfigure(0, weight=1)
+        self.gutter = tk.Canvas(body, width=48, background=SOFT, borderwidth=0, highlightthickness=0)
+        self.gutter.grid(row=0, column=0, sticky="ns")
+        self.editor = tk.Text(
+            body, width=1, height=1, font=self.code_font, undo=True, maxundo=300, wrap="none",
+            padx=10, pady=8, spacing3=3, tabs=(self.code_font.measure("    "),), background=PANEL,
+            foreground=TEXT, insertbackground=TEXT, selectbackground=SELECTED, selectforeground=TEXT,
+            borderwidth=0, highlightthickness=1, highlightbackground=BORDER, highlightcolor=PRIMARY
+        )
+        self.editor.grid(row=0, column=1, sticky="nsew")
+        vertical = ttk.Scrollbar(body, orient="vertical", command=self.editor.yview)
+        vertical.grid(row=0, column=2, sticky="ns")
+        horizontal = ttk.Scrollbar(body, orient="horizontal", command=self.editor.xview)
+        horizontal.grid(row=1, column=1, sticky="ew")
+
+        def scroll(first, last):
+            vertical.set(first, last)
+            self._queue_gutter()
+
+        self.editor.configure(yscrollcommand=scroll, xscrollcommand=horizontal.set)
+        for tag, color in TOKEN_COLORS.items():
+            self.editor.tag_configure(tag, foreground=color)
+        self.editor.tag_configure("finding", background=SELECTED)
+        self.editor.tag_raise("sel")
+        self.editor.bind("<<Modified>>", self._editor_changed)
+        self.editor.bind("<Configure>", self._queue_gutter)
+        self.editor.bind("<KeyRelease>", self._update_cursor)
+        self.editor.bind("<ButtonRelease-1>", self._update_cursor)
+        self.editor.bind("<Tab>", self._indent)
+        self.editor.bind("<Return>", self._newline)
+
+    def _build_results(self):
+        panel = ttk.Frame(self.panes, style="Panel.TFrame")
+        self.panes.add(panel, weight=4)
+        panel.columnconfigure(0, weight=1)
+        panel.rowconfigure(2, weight=1)
+
+        header = ttk.Frame(panel, style="Panel.TFrame", padding=(14, 11))
+        header.grid(row=0, column=0, sticky="ew")
+        header.columnconfigure(1, weight=1)
+        ttk.Label(header, text="Diagnostics", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(header, textvariable=self.summary, style="Muted.TLabel", width=1).grid(
+            row=0, column=1, sticky="ew", padx=8
+        )
+        severity_filter = ttk.Combobox(
+            header, textvariable=self.filter, values=tuple(FILTERS), state="readonly", width=14
+        )
+        severity_filter.grid(row=0, column=2, sticky="e")
+        severity_filter.bind("<<ComboboxSelected>>", self._render_findings)
+
+        table = ttk.Frame(panel, style="Panel.TFrame")
+        table.grid(row=2, column=0, sticky="nsew", padx=14)
+        table.columnconfigure(0, weight=1)
+        table.rowconfigure(0, weight=1)
+        self.results = ttk.Treeview(table, columns=("level", "line", "finding"), show="headings", selectmode="browse")
+        self.results.heading("level", text="Level", anchor="w")
+        self.results.heading("line", text="Line", anchor="e")
+        self.results.heading("finding", text="Finding", anchor="w")
+        self.results.column("level", width=80, minwidth=65, stretch=False)
+        self.results.column("line", width=51, minwidth=44, stretch=False, anchor="e")
+        self.results.column("finding", width=205, minwidth=82)
+        self.results.grid(row=0, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(table, orient="vertical", command=self.results.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        self.results.configure(yscrollcommand=scrollbar.set)
+        for severity, color in SEVERITY_COLORS.items():
+            self.results.tag_configure(severity, foreground=color)
+        self.results.bind("<<TreeviewSelect>>", self._show_detail)
+        self.results.bind("<Return>", self._jump_to_source)
+        self.results.bind("<Double-1>", self._open_clicked_finding)
+
+        details = ttk.Frame(panel, style="Panel.TFrame", padding=(14, 12, 14, 12))
+        details.grid(row=3, column=0, sticky="ew")
+        details.columnconfigure(0, weight=1)
+        ttk.Label(details, textvariable=self.detail_heading, style="Heading.TLabel").grid(
+            row=0, column=0, sticky="w"
+        )
+        self.jump_button = ttk.Button(details, text="Go to source", command=self._jump_to_source, state="disabled")
+        self.jump_button.grid(row=2, column=0, sticky="e", pady=(8, 0))
+        self.detail = tk.Text(
+            details, width=1, height=5, wrap="word", font=self.ui_font, padx=8, pady=6,
+            borderwidth=0, highlightthickness=1, highlightbackground=BORDER, highlightcolor=PRIMARY,
+            background=SOFT, foreground=TEXT, selectbackground=SELECTED, selectforeground=TEXT,
+            state="disabled"
+        )
+        self.detail.grid(row=1, column=0, sticky="ew", pady=(7, 0))
+        self.detail.tag_configure("suggestion", font=self.heading_font)
+        detail_scrollbar = ttk.Scrollbar(details, orient="vertical", command=self.detail.yview, takefocus=False)
+        detail_scrollbar.grid(row=1, column=1, sticky="ns", pady=(7, 0))
+        self.detail.configure(yscrollcommand=detail_scrollbar.set)
+        self._render_findings()
+
+    def _bind_commands(self):
+        for sequence, command in (
+            ("<Control-n>", self.new),
+            ("<Control-o>", self.open),
+            ("<Control-s>", self.save),
+            ("<Control-Shift-S>", self.save_as),
+            ("<F5>", self.run_analysis),
+            ("<Control-Return>", self.run_analysis),
+            ("<Control-Tab>", self._switch_pane),
+        ):
+            self.top.bind(sequence, self._shortcut(command))
+        self.editor.bind("<Control-Return>", self._shortcut(self.run_analysis))
+        self.editor.bind("<Control-Tab>", self._shortcut(self._switch_pane))
+        self.results.bind("<Control-Tab>", self._shortcut(self._switch_pane))
+
+    @staticmethod
+    def _shortcut(command):
+        def invoke(_event):
+            command()
+            return "break"
+
+        return invoke
+
+    def _switch_pane(self):
+        target = self.results if self.top.focus_get() == self.editor else self.editor
+        target.focus_set()
+
+    def _limit_sash(self, _event=None):
+        width = self.panes.winfo_width()
+        if width < 660:
+            return
+        position = self.panes.sashpos(0)
+        if not self.sash_initialized:
+            self.sash_initialized = True
+            self.panes.sashpos(0, min(int(width * 0.55), width - 375))
+            return
+        bounded = min(max(position, 270), width - 375)
+        if position != bounded:
+            self.panes.sashpos(0, bounded)
+
+    def _queue_gutter(self, _event=None):
+        if self.gutter_id is None:
+            self.gutter_id = self.top.after_idle(self._draw_gutter)
+
+    def _draw_gutter(self):
+        self.gutter_id = None
+        self.gutter.delete("all")
+        line = int(self.editor.index("@0,0").split(".")[0])
+        last_line = int(self.editor.index("end-1c").split(".")[0])
+        width = max(48, self.code_font.measure(str(last_line)) + 24)
+        ascent = self.code_font.metrics("ascent")
+        self.gutter.configure(width=width)
+        current = self._selected_finding()
+        while line <= last_line:
+            visible = self.editor.dlineinfo(f"{line}.0")
+            if visible is None:
+                break
+            _, y, _, height, baseline = visible
+            color = MUTED
+            if current and current.line == line:
+                color = SEVERITY_COLORS[current.severity]
+                self.gutter.create_rectangle(0, y, width, y + height, fill=LINE_HIGHLIGHTS[current.severity], width=0)
+                self.gutter.create_rectangle(0, y, 3, y + height, fill=color, width=0)
+            self.gutter.create_text(width - 12, y + baseline - ascent, text=str(line), anchor="ne",
+                                    font=self.code_font, fill=color)
+            line += 1
+
+    def _update_cursor(self, _event=None):
+        line, _ = self.editor.index("insert").split(".")
+        column = len(self.editor.get(f"{line}.0", "insert")) + 1
+        self.cursor.set(f"Ln {line}, Col {column}")
+
+    def _indent(self, _event):
+        prefix = self.editor.get("insert linestart", "insert")
+        if not prefix.strip() and self.indent_unit == "\t":
+            self._insert_at_cursor("\t")
+        else:
+            self._insert_at_cursor(" " * (4 - len(prefix.expandtabs(4)) % 4))
+        return "break"
+
+    def _newline(self, _event):
+        prefix = self.editor.get("insert linestart", "insert")
+        code = prefix.lstrip(" \t")
+        indent = prefix[:len(prefix) - len(code)]
+        if code.rstrip().endswith(":") and not code.startswith("#"):
+            indent += "\t" if indent.startswith("\t") else self.indent_unit
+        self._insert_at_cursor("\n" + indent)
+        return "break"
+
+    def _insert_at_cursor(self, text):
+        if self.editor.tag_ranges("sel"):
+            self.editor.delete("sel.first", "sel.last")
+        self.editor.insert("insert", text)
+        self.editor.see("insert")
+
+    def _source(self):
+        return self.editor.get("1.0", "end-1c")
+
+    def _update_document_label(self):
+        name = self.path.name if self.path else "Untitled.py"
+        if self.dirty:
+            name += " *"
+        self.document_label.set(name)
+        self.top.title(f"{name} — {TITLE}")
+
+    def _editor_changed(self, _event=None):
+        if not self.editor.edit_modified():
+            return
+        self.editor.edit_modified(False)
+        dirty = self._source() != self.saved_source
+        if dirty != self.dirty:
+            self.dirty = dirty
+            self._update_document_label()
+        self._update_cursor()
+        self._queue_gutter()
+        self._invalidate_results()
+        if self.live.get():
+            self.debounce_id = self.top.after(350, self.run_analysis)
+
+    def _invalidate_results(self):
+        self.revision += 1
+        self._cancel_debounce()
+        self.status.set("Source changed")
+        message = "Analyze the current source to see findings."
+        if self.findings is not None or self.analysis_message != message:
+            self.findings = None
+            self.analysis_message = message
+            self.summary.set("")
+            self._render_findings()
+
+    def _cancel_debounce(self):
+        if self.debounce_id is not None:
+            self.top.after_cancel(self.debounce_id)
+            self.debounce_id = None
+
+    def _toggle_live(self):
+        if self.live.get():
+            self.run_analysis()
+        else:
+            self._cancel_debounce()
+
+    def run_analysis(self):
+        self._cancel_debounce()
+        source = self._source()
+        if not source.strip():
+            self.findings = None
+            self.analysis_message = "Open a Python file or paste code to begin."
+            self.summary.set("")
+            self.status.set("Ready")
+            self._render_findings()
+            return
+        if self.pending is not None:
+            self.pending[1].cancel()
+        filename = str(self.path) if self.path else "<editor>"
+        self.status.set("Analyzing…")
+        self.summary.set("Analyzing…")
+        self.pending = self.revision, self.executor.submit(inspect_source, source, filename)
+        if self.poll_id is None:
+            self.poll_id = self.top.after(20, self._check_analysis)
+
+    def _check_analysis(self):
+        self.poll_id = None
+        revision, future = self.pending
+        if not future.done():
+            self.poll_id = self.top.after(20, self._check_analysis)
+            return
+        self.pending = None
+        if revision != self.revision:
+            return
+        try:
+            self.findings, tokens, elapsed = future.result()
+        except Exception as error:
+            self.findings = None
+            self.analysis_message = f"Analysis could not finish. {error}"
+            self.status.set("Analysis failed")
+            self.summary.set("")
+        else:
+            self._apply_highlights(tokens)
+            count = len(self.findings)
+            duration = "<1 ms" if elapsed < 0.001 else f"{elapsed * 1000:.0f} ms"
+            noun = "finding" if count == 1 else "findings"
+            self.status.set(f"Analysis complete · {count} {noun} · {duration}")
+        self._render_findings()
+
+    def _apply_highlights(self, tokens):
+        for tag in TOKEN_COLORS:
+            self.editor.tag_remove(tag, "1.0", "end")
+        for tag, positions in tokens.items():
+            indices = [self._source_index(line, column) for line, column in positions]
+            if indices:
+                self.editor.tag_add(tag, *indices)
+
+    def _source_index(self, line, column):
+        return f"{line}.0 + {max(0, column)} chars"
+
+    def _render_findings(self, _event=None):
+        selected = self._selected_finding()
+        children = self.results.get_children()
+        if children:
+            self.results.delete(*children)
+        self.visible_findings.clear()
+
+        if self.findings is not None:
+            counts = Counter(item.severity for item in self.findings)
+            self.summary.set("  ·  ".join(
+                f"{counts[level]} {label.lower()}{'s' if label != 'Info' and counts[level] != 1 else ''}"
+                for level, label in SEVERITIES.items() if counts[level]
+            ) or "No findings")
+            filter_level = FILTERS[self.filter.get()]
+            for finding in self.findings:
+                if filter_level is not None and finding.severity != filter_level:
+                    continue
+                row = self.results.insert(
+                    "", "end", values=(SEVERITIES[finding.severity], finding.line, finding.message),
+                    tags=(finding.severity,)
+                )
+                self.visible_findings[row] = finding
+        if self.visible_findings:
+            row = next((row for row, item in self.visible_findings.items() if item == selected), None)
+            row = row or next(iter(self.visible_findings))
+            self.results.selection_set(row)
+            self.results.focus(row)
+            self.results.see(row)
+        self._show_detail()
+
+    def _selected_finding(self):
+        selected = self.results.selection()
+        return self.visible_findings.get(selected[0]) if selected else None
+
+    def _show_detail(self, _event=None):
+        finding = self._selected_finding()
+        self.editor.tag_remove("finding", "1.0", "end")
+        self._queue_gutter()
+        if finding:
+            self.detail_heading.set(f"{finding.code} · Line {finding.line}, col {finding.column}")
+            content = finding.message
+            line = f"{finding.line}.0"
+            self.editor.tag_configure("finding", background=LINE_HIGHLIGHTS[finding.severity])
+            self.editor.tag_add("finding", line, f"{line} lineend + 1 char")
+        else:
+            self.detail_heading.set("Finding details")
+            if self.findings is None:
+                content = self.analysis_message
+            elif self.findings:
+                content = "No findings match the selected severity."
             else:
-
-                # Try to open the file
-                # set the window title
-                top.title("Intelligent Logical Error Detection and Mitigation Model for Python - " + os.path.basename(
-                    self.file))
-                self.Text1.delete(1.0, tk.END)
-                file = open(self.file, "r")
-                self.Text1.insert(1.0, file.read())
-                file.close()
-                with open("sentencesword", "w") as stword:
-                    stword.write(self.Text1.get(1.0,tk.END))
-                    stword.close()
-
-        def popup(event):
-            menu.post(event.x_root, event.y_root)
-
-        def twdel():
-            cleanfield()
-            deltextfile()
-
-        def cleanfield():
-            self.Entry1.delete(0, 'end')
-            self.Text1.delete(1.0, tk.END)
-            self.Text2.delete(1.0, tk.END)
-            self.Text3.delete(1.0, tk.END)
-            self.Text4.delete(1.0, tk.END)
-            self.Text5.delete(1.0, tk.END)
-            self.Text6.delete(1.0, tk.END)
-            self.Text7.delete(1.0, tk.END)
-            self.Text8.delete(1.0, tk.END)
-            self.Text9.delete(1.0, tk.END)
-            self.Text10.delete(1.0, tk.END)
-
-        def deltextfile():
-            os.remove("sentencesword")
-
-        def keyboardkeypressed(key):
-            with open("sentencesword", "w") as stwrd:
-                stwrd.write(self.Text1.get(1.0,tk.END))
-                stwrd.close()
-            x = key.char
-            if ord(x) == 13:
-                    with open("sentencesword", "a") as stword:
-                        stword.write(self.Entry1.get())
-                        stword.close()
-                        self.Entry1.delete(0,'end')
-                        corretext()
-        totime =""
-        def corretext():
-            totime = time.time()
-            with open("sentencesword") as infile, open("sentenceswor", 'w') as outfile:
-                for line in infile:
-                    if not line.strip(): continue  # skip the empty line
-                    outfile.write(line)
-            with open("sentenceswor", "r") as stwrd:
-                self.Text1.delete(1.0, tk.END)
-                stwrd = stwrd.read()
-                self.Text1.insert(1.0,stwrd)
-                x = self.Text1.get(1.0, tk.END)
-                removeunvariable()
-                variable()
-                if len(self.Text2.get("1.0", tk.END)) == 1:
-                    self.Text3.delete(1.0,tk.END)
-                duplicate()
-                if "[" and "]" and "(" and ")" and "print" and "while" in x:
-                    self.Text6.delete(1.0,tk.END)
-                if "/" in x:
-                    findingsha()
-                if len(self.Text2.get("1.0", tk.END)) == 1:
-                    removingelement()
-                for line in x:
-                    if "[" and "]" in line:
-                        indexarray()
-                reassigning()
-                if "+=" in x or "-=" in x:
-                    infinityloop()
-                    comparingword()
-            print("Total Time Cycle = " + str(time.time() - totime))
-
-
-
-        reeletime = ""
-        def removingelement():
-            reeletime = time.time()
-            self.Text5.delete(1.0, tk.END)
-            exlin = list()
-            x = self.Text1.get(1.0, tk.END)
-            with open("dupai", "w") as dupli:
-                dupli.write(x)
-                dupli.close()
-            with open("dupai", "r") as dup:
-                exline = set()
-                for line in dup:
-                    if line in exline:
-                        self.Text5.insert(1.0, line)
-                    else:
-                        exline.add(line)
-            exlin = exline
-            #self.Text3.insert(1.0, exlin)
-            with open("dupaires", "w") as fianlremove:
-                fianlremove.write(str(exlin))
-                fianlremove.close()
-                self.Text5.delete(1.0, tk.END)
-
-            with open("dupaires", "r") as fialremove:
-                fialr = fialremove.read().replace("{", "").replace("}", "").replace("'", "").replace("\\n", "").replace(
-                    ",", "\n")
-                self.Text5.insert(1.0, fialr)
-                filr = fialr.replace(" ", "")
-            with open("duplicate_clean.py", "w") as clan:
-                clan.write('')
-                clan.close()
-            with open("duplicate_clean.py", "a") as clan:
-                clan.write(filr)
-                clan.close()
-                msg = "_____________________________________________\n"
-                self.Text5.insert(1.0, msg)
-                msg = "a clean file created named duplicate_clean.py"
-                self.Text5.insert(1.0, msg)
-            print("Removing Duplication Time = "+str(time.time()-reeletime))
-
-
-        retime = ""
-        def removeunvariable():
-            retime = time.time()
-            self.Text3.delete(1.0,tk.END)
-            x = self.Text1.get(1.0, tk.END)
-            with open("mnflex", "w") as maf:
-                maf.write(x)
-                maf.close()
-            with open("mnflex", "r") as f:
-                f = f.read().splitlines()
-                for line in f:
-                    if "while" not in line:
-                        if "+=" not in line:
-                            if "-=" not in line:
-                                if "print" not in line:
-                                    if "." not in line:
-                                        if "," not in line:
-                                            if "\\" not in line:
-                                                if "/" not in line:
-                                                    self.Text2.insert(1.0, line + " ")
-
-            with open("vribleex", "w") as varia:
-                varia.write(self.Text2.get(1.0, tk.END))
-                varia.close()
-                self.Text2.delete(1.0, tk.END)
-
-            with open("vribleex", "r") as vria:
-                vx = vria.read().replace("=", '').split()
-                for word in vx:
-                    if word.isdigit() == True:
-                        print(" ")
-                    else:
-                        self.Text2.insert(1.0, "\n " + word + "\n")
-
-            with open("lnevariable", "w") as aloneva:
-                aloneva.write(self.Text2.get(1.0, tk.END))
-                aloneva.close()
-                self.Text2.delete(1.0, tk.END)
-
-            exline = set()
-            with open("lnevariable", "r") as alonea:
-                alonea = alonea.read().replace("\n", "").split()
-                for line in alonea:
-                    if line in exline:
-                        line
-                    else:
-                        exline.add(line)
-                        self.Text2.insert(1.0, line + " \n")
-
-            with open("inlvariles", "w") as finalvariles:
-                finalvariles.write(self.Text2.get(1.0, tk.END))
-                finalvariles.close()
-                self.Text2.delete(1.0, tk.END)
-
-            with open("inlvariles", "r") as fnalva:
-                fnalva = fnalva.read().replace(' ', "").split()
-            with open("mnflex", "r") as fna:
-                fna = fna.read().splitlines()
-                for word in fnalva:
-                    for line in fna:
-                        if word in line:
-                            self.Text2.insert(1.0, line + "\n")
-
-            with open("resulariable", "w") as resfvar:
-                resfvar.write(self.Text2.get(1.0, tk.END))
-                resfvar.close()
-
-            with open("inlvariles", "r") as finalvaris:
-                finalvaris = finalvaris.read().split()
-                variables = np.asarray(finalvaris)
-
-            with open("resulariable", "r") as resvar:
-                self.Text2.delete(1.0, tk.END)
-                resvar = resvar.read().splitlines()
-                resultarr = np.asarray(resvar)
-                for word in variables:
-                    for line in resultarr:
-                        if word in line:
-                            self.Text2.insert(1.0, word + " ")
-
-            with open("fresulariable", "w") as resar:
-                resar.write(self.Text2.get(1.0, tk.END))
-                resar.close()
-                self.Text2.delete(1.0, tk.END)
-            with open("fresulariable", "r") as file:
-                wordcount = Counter(file.read().split())
-                self.Text2.insert(1.0, wordcount)
-
-            with open("sinevari", "w") as singlevar:
-                singlevar.write(self.Text2.get(1.0, tk.END))
-                singlevar.close()
-                self.Text2.delete(1.0, tk.END)
-
-            with open("sinevari", "r") as singleva:
-                singleva = singleva.read().replace("Counter", "").replace("(", "").replace(")", "").replace("'",
-                                                                                                            " ").replace(
-                    "[", " ").replace("]", " ").replace("{", "").replace("}", "").replace(":", "").replace(",",
-                                                                                                           "").split()
-                self.Text2.insert(1.0, singleva)
-            with open("slevari", "w") as sinlevar:
-                sinlevar.write(self.Text2.get(1.0, tk.END))
-                sinlevar.close()
-                self.Text2.delete(1.0, tk.END)
-            with open("slevari", "r") as sinle:
-                single = np.asarray(singleva)
-                for i in range(len(single)):
-                    if single[i] == "1":
-                        self.Text2.insert(1.0, single[i - 1] + " \n")
-            with  open("getusedvari", "w") as getus:
-                getus.write(self.Text2.get(1.0, tk.END))
-                getus.close()
-            with  open("getusedvari", "r") as getss:
-                with  open("mnflex", "r") as getsws:
-                    getsws = getsws.read().splitlines()
-                getsss = getss.read().split()
-                assd = np.asarray(getsss)
-                asds = np.asarray(getsws)
-                self.Text2.delete(1.0, tk.END)
-                for i in range(len(assd)):
-                    v = ""
-                    v = assd[i]
-                    for line in asds:
-                        if v in line:
-                            self.Text2.insert(1.0, line + "\n")
-                        if v not in line:
-                            self.Text3.insert(1.0, line + "\n")
-                with open("sourcecode", "w") as sources:
-                    sources.write(self.Text3.get(1.0, tk.END))
-                    sources.close()
-                    self.Text3.delete(1.0, tk.END)
-                with open("sourcecode", "r") as surces:
-                    surces = surces.read().splitlines()
-                    ase = np.asarray(surces)
-                    for line in surces:
-                        self.Text3.insert(1.0, line + "\n")
-
-                with open("MLogical_clean.py", "w") as clan:
-                    clan.write(self.Text3.get(1.0, tk.END))
-                clan.close()
-                msg = "_____________________________________________"
-                self.Text3.insert(1.0, msg)
-                msg = "\na clean file created named MLogical_clean.py"
-                self.Text3.insert(1.0, msg)
-                self.Text3.insert(1.0, "\n")
-            print("Removing Variable Time = "+str(time.time()-retime))
-
-        looptime =""
-        def comparingword():
-            looptime = time.time()
-            lineList = list()
-            with open("mainfile", "w") as maf:
-                maf.write(self.Text10.get(1.0, tk.END))
-                maf.close()
-            with open("mainfile", "r") as f:
-                for line in f:
-                    if "print" not in line:
-                        lineList.append(line)
-
-                self.Text8.insert(1.0, lineList)
-                f.close()
-
-                with open("loop1", "w") as file1:
-                    file1.write(self.Text8.get(1.0, tk.END))
-                    self.Text8.delete(1.0, tk.END)
-                    file1.close()
-                    print("1. Done")
-            convert()
-
-        def convert():
-            print("2. Convert")
-            with open('loop1', 'r') as f:
-                data = f.read().replace('}', '')
-                dats = data.replace('{', '')
-                self.Text8.insert(1.0, dats)
-                xc = dats.split()
-                self.Text9.insert(1.0, xc)
-                fxc = open("single", "w")
-                fxc.write(self.Text3.get(1.0, tk.END))
-                fxc.close()
-                self.Text9.delete(1.0, tk.END)
-                print("2. Done ")
-                newtwo()
-
-        def newtwo():
-            print("3. New Two")
-            with open("single", "r") as fg:
-                a = fg.read().split()
-                b = []
-                for item in a:
-                    if item not in b:
-                        b.append(item)
-                    else:
-                        self.Text3.insert(1.0, item + " = ")
-                        fxcx = open("equal", "w")
-                        fxcx.write(self.Text3.get(1.0, tk.END))
-                        fxcx.close()
-                        break
-                        print(item)
-            self.Text3.delete(1.0, tk.END)
-            with open('single', 'r') as f:
-                data = f.read().split()
-                self.Text8.insert(1.0, data)
-                f.close()
-                print("3. Done")
-                matchvari()
-
-        def matchvari():
-            print("4. Match Variable")
-            digitalnum = open("single", "r")
-            dig = digitalnum.read()
-            x = [int(s) for s in dig.split() if s.isdigit()]
-            self.Text8.insert(1.0, x)
-            fxcx = open("digi", "w")
-            fxcx.write(self.Text8.get(1.0, tk.END))
-            fxcx.close()
-            self.Text8.delete(1.0, tk.END)
-            print("4. Done")
-            merging()
-
-        def merging():
-            print("5. Merging")
-            with open("digi", "r") as digi:
-                with open("equal", "r") as eqal:
-                    x = digi.read().split()
-                    y = eqal.read().splitlines()
-                    print(x)
-                    print(y)
-                    xarr = np.asanyarray(x)
-                    yarr = np.asanyarray(y)
-                    for line in yarr:
-                        for i in range(len(xarr)):
-                            x = " " + line + xarr[i]
-                            self.Text9.insert(1.0, x)
-                with open("vari", "w") as f:
-                    f.write(self.Text9.get(1.0, tk.END))
-                    f.close()
-                    self.Text9.delete(1.0, tk.END)
-                print("5. Done")
-            matchingvari()
-
-        def matchingvari():
-            print("6. Matching Varible")
-            with open('vari', 'r') as f:
-                data = f.read().replace('}', '')
-                dats = data.replace('{', ' ')
-                xc = dats.split()
-                self.Text8.insert(1.0, xc)
-                print(xc)
-                f.close()
-                with open('lineloop', 'w') as f:
-                    f.write(self.Text8.get(1.0, tk.END))
-                    f.close()
-                    self.Text8.delete(1.0, tk.END)
-                    print("6. Done")
-                    lineloop()
-
-        def lineloop():
-            print("7. line loop ")
-            with open("lineloop", "r") as f:
-                data = f.read().split()
-                arraynew = np.asanyarray(data)
-                x = len(data)
-                y = len(arraynew) - 1
-            c = 0
-            while c < y:
-                v = ""
-                v = arraynew[c]
-                c += 1
-                v = v + " " + arraynew[c]
-                c += 1
-                v = v + " " + arraynew[c]
-                c += 1
-                self.Text8.insert(1.0, v + "\n")
-
-            with open("seq", "w") as f:
-                f.write(self.Text8.get(1.0, tk.END))
-                self.Text8.delete(1.0, tk.END)
-                f.close()
-                print("7. Done")
-                matcingstring()
-
-        def matcingstring():
-            print("8. Matching String")
-            f1x = list()
-            f2x = list()
-            with open("loop1", "r") as f1:
-                with open("seq", "r") as f2:
-                    with open('match', 'w+') as outfile:
-                        data = f1.read().replace('}', '')
-                        dats = data.replace('{', '')
-                        dats = dats.splitlines()
-                        seqa = f2.read().splitlines()
-                        f1.close()
-                        f2.close()
-                        for line in dats:
-                            f1x.append(line)
-                        for line in seqa:
-                            f2x.append(line)
-                        for element in f2x:
-                            for element2 in f1x:
-                                if element == element2:
-                                    outfile.write(element + "\n")
-
-                    outfile.close()
-                    print("8. Done")
-                    loopmeaning()
-
-        def corecttest():
-            with open("match", "r") as maith:
-                d = maith.read().replace('"', "")
-                d = d.replace('[', '')
-                d = d.replace(']', '')
-                d = d.replace('{', '')
-                d = d.replace('}', '')
-                d = d.replace("'", '')
-                print("corrt")
-                print(d)
-                maith.close()
-            with open("match", "w") as mct:
-                mct.write(d)
-                mct.close()
-                loopmeaning()
-
-        def loopmeaning():
-            print("9. Loop Meaning")
-            with open("loop_find", "w") as lowrite:
-                with open("loop1", 'r') as f1:
-                    data = f1.read().replace('}', '')
-                    dats = data.replace('{', '')
-                    dats = dats.splitlines()
-                    for line in dats:
-                        print(line)
-                        if "while" in line:
-                            x = line + "\n"
-                            print(x)
-                            lowrite.write(x)
-                            lowrite.close()
-                            f1.close()
-                            print("9. Done")
-            loopinde()
-
-        def comparingloop():
-            print("10. Comparing Loop")
-            wr = ""
-            with open("loop_find", "r") as lowrite:
-                x = lowrite.read().split()
-                with open("match", "r") as matches:
-                    matche = matches.read().replace("[", "").split()
-                    arraynew = np.asanyarray(matche)
-                    print(x)
-                    print(matche)
-                    for word in x:
-                        for words in matche:
-                            if word in words:
-                                wr = word
-                                j = np.where(arraynew == wr)
-                                print(j)
-                                h = j[0]
-                                print(j[0])
-                                print(h)
-                                h += 2
-                                u = arraynew[h]
-                                lowrite.close()
-                                matches.close()
-                                arrayfianlreplace = np.asanyarray(x)
-                                for word in arrayfianlreplace:
-                                    if wr == word:
-                                        d = np.where(arrayfianlreplace == word)
-                                        h = d[0]
-                                        arrayfianlreplace[h] = u
-                                with open("replacedlooop", "w") as fe:
-                                    self.Text8.insert(1.0, arrayfianlreplace)
-                                    fe.write(self.Text8.get(1.0, tk.END))
-                                    fe.close()
-                print("10. Done")
-
-        def loopinde():
-            print("11. Loopinde")
-            condi = ""
-            with open("loop1", "r") as linde:
-                x = linde.read().split()
-                arrayy = np.asanyarray(x)
-                for i in range(len(x)):
-                    if "+=" == arrayy[i]:
-                        condi = "+"
-                for i in range(len(x)):
-                    if condi == "":
-                        if "-=" == arrayy[i]:
-                            condi = "-"
-                with open("condie", "w") as  coni:
-                    coni.write(condi)
-                    coni.close()
-                    print("11. Done")
-                    loopcondition()
-
-        def loopcondition():
-            print("12. Loop Condition")
-            with open("loop1", "r") as linde:
-                with open("condie", "r") as repl:
-                    data = linde.read().replace('}', '')
-                    dats = data.replace('{', '')
-                    x = dats.split()
-                    y = repl.readline()
-                    y = y + "="
-                    arrayay = np.asanyarray(x)
-                    ce = np.where(arrayay == y)
-                    h = ce[0]
-                    h += 1
-                    varie = arrayay[h]
-                    with open("match", "r") as matt:
-                        daa = matt.read().replace('}', '')
-                        daas = daa.replace('{', '')
-                        va = daas.split()
-                        arvaria4 = np.asanyarray(va)
-                    with open("equal", "r") as mat:
-                        da = mat.read().replace('}', '')
-                        das = da.replace('{', '')
-                        v = das.split()
-                        arvari6 = np.asanyarray(v)
-                        x = set(arvaria4).difference(arvari6)
-                        print(x)
-                        self.Text8.delete(1.0, tk.END)
-                        self.Text8.insert(1.0, x)
-                        with open("variea", "w") as var:
-                            var.write(self.Text8.get(1.0, tk.END))
-                            self.Text8.delete(1.0, tk.END)
-                            var.close()
-                            print("12. Done")
-                            loopst()
-
-        def loopst():
-            print("13. Loop ST")
-            with open("variea", "r") as vari:
-                x = vari.read()
-                x = x.replace("{", "")
-                x = x.replace("}", "")
-                x = x.replace("'", "")
-                y = x.replace(",", "")
-                y = y.split()
-                arew = np.asanyarray(y)
-                d = len(arew)
-
-                with open("match", "r") as matt:
-                    daa = matt.read().replace('}', '')
-                    daas = daa.replace('{', '')
-                    va = daas.split()
-                    arv = np.asanyarray(va)
-                    i = 0
-                    vao = ""
-                    va = ""
-                    v = ""
-                    while i < d:
-                        s = arew[i]
-                        xx = np.where(arv == s)
-                        xi = xx[0]
-                        vao = arv[xi]
-                        print(vao)
-                        xi -= 1
-                        va = arv[xi]
-                        print(va)
-                        xi -= 1
-                        v = arv[xi]
-                        print(v)
-                        i += 1
-
-                with open("start", "w") as ini:
-                    reser = np.asarray(vao)
-                    self.Text8.insert(1.0, reser[0])
-                    ini.write(self.Text8.get(1.0, tk.END))
-                    ini.close()
-                    self.Text8.delete(1.0, tk.END)
-                    incvalue()
-
-        def incvalue():
-            with open("condie", "r") as condi:
-                inc = condi.read()
-                with open("loop1", "r") as linde:
-                    x = linde.read().split()
-                    arrayy = np.asanyarray(x)
-                    condi.close()
-                    linde.close()
-                    h = ""
-                if inc == "+":
-                    val = inc + "="
-                    c = np.where(arrayy == val)
-                    f = c[0]
-                    f += 1
-                    h = arrayy[f]
-                    self.Text8.insert(1.0, h)
-                    self.Text8.insert(1.0, val)
-
-                if inc == "-":
-                    vl = inc + "="
-                    j = np.where(arrayy == vl)
-                    k = j[0]
-                    k += 1
-                    h = arrayy[k]
-                    self.Text8.insert(1.0, h)
-                    self.Text8.insert(1.0, vl)
-
-            with open("incval", "w") as ind:
-                ind.write(self.Text8.get(1.0, tk.END))
-                ind.close()
-                self.Text8.delete(1.0, tk.END)
-                matchwhiletest()
-
-        def matchwhiletest():
-            with open("loop_find", "r") as file:
-                x = file.read()
-                arr = np.asanyarray(re.findall(r'-?\d+', x))
-                for i in range(len(arr)):
-                    o = arr[i] + ":"
-                    if o in x:
-                        h = re.findall(r'-?\d+', o)
-                        self.Text8.insert(1.0, h)
-                        with open("true", "w") as tru:
-                            tru.write(self.Text8.get(1.0, tk.END))
-                            tru.close()
-                            self.Text8.delete(1.0, tk.END)
-            Loopcreation()
-
-        def Loopcreation():
-            print("Loop Creation")
-            self.Text9.delete(1.0, tk.END)
-            with open("start", "r") as ste:
-                x = ste.read()
-                x = x.replace("[", "").replace("]", "").replace("'", "")
-                newx = np.asarray(x)
-            with open("incval", "r") as invl:
-                y = invl.read()
-                y = y.replace("[", "").replace("]", "").replace("'", "").replace("=", " ")
-                y = y.split()
-                print(y)
-                arr = np.asanyarray(y)
-                a1 = int(x)
-                a2 = int(arr[1])
-                a3 = arr[0]
-                a3 = a3 + arr[1]
-                a3 = int(a3)
-                print(a3)
-                print(a1)
-                print(a2)
-                o = 0
-                xo = 0
-
-                if "+" in arr:
-                    t = a1
-                    while o < 12000:
-                        self.Text9.insert(1.0, t)
-                        self.Text9.insert(1.0, " ")
-                        t = t + a2
-                        print(o)
-                        o += 1
-
-                if "-" in arr:
-                    t = a1
-                    while o < 12000:
-                        print(o)
-                        self.Text9.insert(1.0, t)
-                        self.Text9.insert(1.0, " ")
-                        t = t + a3
-                        o += 1
-
-            with open("result", "w") as res:
-                res.write(self.Text9.get(1.0, tk.END))
-                self.Text9.delete(1.0, tk.END)
-                res.close()
-                findtheeqaution()
-
-        def findtheeqaution():
-            with open("loop_find", "r") as file:
-                x = file.read().split()
-                eql = np.asanyarray(x)
-                vx = ""
-
-                if "!=" in eql:
-                    vx = "!="
-
-                if "==" in eql:
-                    vx = "=="
-
-                if ">" in eql:
-                    vx = ">"
-
-                if "<" in eql:
-                    vx = "<"
-
-            self.Text9.insert(1.0, vx)
-            with  open("eqlsign", "w") as eqlsi:
-                eqlsi.write(self.Text9.get(1.0, tk.END))
-                eqlsi.close()
-                resultmatch()
-
-        def resultmatch():
-            with open("result", "r") as resu:
-                x = resu.read().split()
-                arrayresult = np.asanyarray(x)
-                with open("true", "r") as tru:
-                    y = tru.read().split()
-                    arrayresult1 = np.asanyarray(y)
-                    print(arrayresult1)
-                    with open("eqlsign", "r") as condi:
-                        z = condi.read()
-            print(arrayresult)
-            print(arrayresult1)
-            print(z)
-            print("_____________")
-
-            if ">" in z:
-                d = int(arrayresult1[0])
-                h = 0
-                print(d)
-                for i in range(len(arrayresult)):
-                    g = int(arrayresult[i])
-                    if g > d:
-                        h += 1
-                        break
-                if h == 1:
-                    self.Text9.insert(1.0, "loop will terminate")
-                if h == 0:
-                    self.Text9.insert(1.0, "loop will not terminate")
-
-            if '<' in z:
-                d = int(arrayresult1[0])
-                g = int(arrayresult[0])
-                print("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa d ", d)
-                print("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa d ", g)
-                if g < d:
-                    self.Text9.insert(1.0, "loop will not run")
-                d = int(arrayresult1[0])
-                h = 0
-                for i in range(len(arrayresult)):
-                    g = int(arrayresult[i])
-                    if g < d:
-                        h += 1
-                        break
-                if h == 1:
-                        self.Text9.insert(1.0,"loop will terminate")
-                if h == 0:
-                    self.Text9.insert(1.0,"loop will not terminate")
-
-            if "==" in z:
-                d = arrayresult1[0]
-                x = np.where(arrayresult == d)
-                with open("plufinal", "w") as plu:
-                    plu.write(str(arrayresult[x]))
-                    plu.close()
-                with open("plufial", "w") as plux:
-                    plux.write(str(d))
-                    plux.close()
-                with open("plufinal", "r") as pu:
-                    sd = pu.read().replace("[", "").replace("]", "").replace("'", "")
-                    print("sd =", sd)
-                with open("plufial", "r") as pux:
-                    sdx = pux.read().replace("[", "").replace("]", "").replace("'", "")
-                print("sdx ", sdx)
-                if sdx == sd:
-                    self.Text9.insert(1.0,"loop will terminate")
-                else:
-                    self.Text9.insert(1.0,"loop will not terminate")
-
-            if "!=" in z:
-                d = arrayresult1[0]
-                x = np.where(arrayresult == d)
-                with open("plufnal", "w") as plu:
-                    plu.write(str(arrayresult[x]))
-                    plu.close()
-                with open("pluial", "w") as plux:
-                    plux.write(str(d))
-                    plux.close()
-                with open("plufnal", "r") as pu:
-                    sd = pu.read().replace("[", "").replace("]", "").replace("'", "")
-                print("sd =", sd)
-                with open("pluial", "r") as pux:
-                    sdx = pux.read().replace("[", "").replace("]", "").replace("'", "")
-                    if sdx == sd:
-                        self.Text9.insert(1.0,"loop will terminate")
-                    else:
-                        self.Text9.insert(1.0,"loop will not terminate")
-
-            print("Logical Loop Detecion Time = "+str(time.time()-looptime))
-
-        vartime = ""
-        def variable():
-            vartime = time.time()
-            x = self.Text1.get(1.0, tk.END)
-            with open("mainflex", "w") as maf:
-                maf.write(x)
-                maf.close()
-            with open("mainflex", "r") as f:
-                f = f.read().splitlines()
-                for line in f:
-                    if "while" not in line:
-                        if "+=" not in line:
-                            if "-=" not in line:
-                                if "print" not in line:
-                                    if "." not in line:
-                                        if "," not in line:
-                                            if "\\" not in line:
-                                                if "/" not in line:
-                                                    self.Text2.insert(1.0,line+" ")
-
-            with open("varibleex","w") as varia:
-                varia.write(self.Text2.get(1.0,tk.END))
-                varia.close()
-                self.Text2.delete(1.0,tk.END)
-
-            with open("varibleex","r") as vria:
-                vx = vria.read().replace("=",'').split()
-                for word in vx:
-                    if word.isdigit()== True:
-                        print(" ")
-                    else:
-                        self.Text2.insert(1.0,"\n "+word+"\n")
-
-
-            with open ("lonevariable","w") as aloneva:
-                aloneva.write(self.Text2.get(1.0,tk.END))
-                aloneva.close()
-                self.Text2.delete(1.0, tk.END)
-
-            exline = set()
-            with open ("lonevariable","r") as alonea:
-                alonea = alonea.read().replace("\n","").split()
-                for line in alonea:
-                    if line in exline:
-                        line
-                    else:
-                        exline.add(line)
-                        self.Text2.insert(1.0,line+" \n")
-
-
-            with open ("inalvariables","w") as finalvariles:
-                finalvariles.write(self.Text2.get(1.0,tk.END))
-                finalvariles.close()
-                self.Text2.delete(1.0,tk.END)
-
-            with open ("inalvariables","r") as fnalva:
-                fnalva = fnalva.read().replace(' ',"").split()
-            with open ("mainflex","r") as fna:
-                fna = fna.read().splitlines()
-                for word in fnalva:
-                    for line in fna:
-                        if word in line:
-                            self.Text2.insert(1.0,line+"\n")
-
-            with open("resultvariable","w") as resfvar:
-                resfvar.write(self.Text2.get(1.0,tk.END))
-                resfvar.close()
-
-            with open("inalvariables","r") as finalvaris:
-                finalvaris = finalvaris.read().split()
-                variables = np.asarray(finalvaris)
-
-            with open("resultvariable","r") as resvar:
-                self.Text2.delete(1.0,tk.END)
-                resvar = resvar.read().splitlines()
-                resultarr = np.asarray(resvar)
-                for word in variables:
-                    for line in resultarr:
-                        if word in line:
-                            self.Text2.insert(1.0, word+" ")
-
-            with open("fresultvariable","w") as resar:
-                resar.write(self.Text2.get(1.0,tk.END))
-                resar.close()
-                self.Text2.delete(1.0,tk.END)
-            with open("fresultvariable","r") as file:
-                wordcount = Counter(file.read().split())
-                self.Text2.insert(1.0,wordcount)
-
-            with open ("singlevari","w") as singlevar:
-                singlevar.write(self.Text2.get(1.0,tk.END))
-                singlevar.close()
-                self.Text2.delete(1.0,tk.END)
-
-            with open ("singlevari","r") as singleva:
-                singleva = singleva.read().replace("Counter","").replace("(","").replace(")","").replace("'"," ").replace("["," ").replace("]"," ").replace("{","").replace("}","").replace(":","").replace(",","").split()
-                self.Text2.insert(1.0,singleva)
-            with open ("sinlevari","w") as sinlevar:
-                sinlevar.write(self.Text2.get(1.0,tk.END))
-                sinlevar.close()
-                self.Text2.delete(1.0,tk.END)
-            with open ("sinlevari","r") as sinle:
-                single = np.asarray(singleva)
-                for i in range(len(single)):
-                    if single[i] == "1":
-                        self.Text2.insert(1.0, single[i-1]+" \n")
-            print("Unused Varible Detection Time = "+str(time.time()-vartime))
-
-        astime = 0
-        def reassigning():
-            x = self.Text1.get(1.0, tk.END)
-            with open("mainfilex", "w") as maf:
-                maf.write(x)
-                maf.close()
-            with open("mainfilex", "r") as f:
-                f = f.read().splitlines()
-                for line in f:
-                    if "while" not in line:
-                        if "+=" not in line:
-                            if "-=" not in line:
-                                if "print" not in line:
-                                    if "." not in line:
-                                        if "," not in line:
-                                            if "\\" not in line:
-                                                if "/" not in line:
-                                                    self.Text8.insert(1.0, line + " ")
-
-            with open("variableex", "w") as varia:
-                varia.write(self.Text8.get(1.0, tk.END))
-                varia.close()
-                self.Text8.delete(1.0, tk.END)
-
-            with open("variableex", "r") as vria:
-                vx = vria.read().replace("=", '').split()
-                for word in vx:
-                    if word.isdigit() == True:
-                        print(" ")
-                    else:
-                        self.Text8.insert(1.0, "\n " + word + "\n")
-
-            with open("alonevariable", "w") as aloneva:
-                aloneva.write(self.Text8.get(1.0, tk.END))
-                aloneva.close()
-                self.Text8.delete(1.0, tk.END)
-
-            exline = set()
-            with open("alonevariable", "r") as alonea:
-                alonea = alonea.read().replace("\n", "").split()
-                for line in alonea:
-                    if line in exline:
-                        line
-                    else:
-                        exline.add(line)
-                        self.Text8.insert(1.0, line + " \n")
-
-            with open("finalvariables", "w") as finalvariles:
-                finalvariles.write(self.Text8.get(1.0, tk.END))
-                finalvariles.close()
-                self.Text8.delete(1.0, tk.END)
-
-            with open("finalvariables", "r") as fnalva:
-                fnalva = fnalva.read().replace(' ', "").split()
-            with open("mainfilex", "r") as fna:
-                fna = fna.read().splitlines()
-                for word in fnalva:
-                    for line in fna:
-                        if word in line:
-                            self.Text8.insert(1.0, line + "\n")
-
-            with open("resultofvariable", "w") as resfvar:
-                resfvar.write(self.Text8.get(1.0, tk.END))
-                resfvar.close()
-                self.Text8.delete(1.0, tk.END)
-
-
-            with open("finalvariables", "r") as finalvaris:
-                finalvaris = finalvaris.read().split()
-                redf = np.asarray(finalvaris)
-
-            with open("resultofvariable", "r") as resvar:
-                resvar = resvar.read().splitlines()
-                resultarr = np.asarray(resvar)
-                resultarrlen = len(resultarr)
-                onelessresult = resultarrlen - 1
-
-                for i in range(len(redf)):
-                    f = 0
-                    while f < onelessresult:
-                        o = redf[i]
-                        u = redf[i] + " = "
-                        x = resultarr[f]
-                        y = resultarr[f + 1]
-                        if o in x and o in y:
-                            msg = ("Current Testing ( " + o + " ) variable on " + y + " and " + x + ".\n")
-                            self.Text8.insert(1.0,msg)
-                        if o in x and u in y:
-                            mssg = ("Operation Verifying on " + o + " variable between " + y + " and " + x + " lines.\n")
-                            self.Text8.insert(1.0,mssg)
-                        if u in x and u in y:
-                            msssg = ("Variable Value is Reassigned without Operation applying between " + x + " and " + y + ".\n")
-                            self.Text8.insert(1.0, msssg)
-                        f += 1
-            print("Reassigning Value Time = "+str(time.time()-astime))
-
-        duptime = ''
-
-        def duplicate():
-            duptime = time.time()
-            self.Text4.delete(1.0, tk.END)
-            x = self.Text1.get(1.0, tk.END)
-            with open("dupi", "w") as dupli:
-                dupli.write(x)
-                dupli.close()
-            with open("dupi", "r") as dup:
-                exline = set()
-                for line in dup:
-                    linel = line.lower()
-                    if linel in exline:
-                        self.Text4.insert(1.0, linel)
-                    else:
-                        exline.add(linel)
-            print("Duplication Detection Time = "+str(time.time()-duptime))
-
-        arraytime = 0
-        def indexarray():
-            arraytime = time.time()
-            self.Text7.delete(1.0,tk.END)
-            b = 0
-            x = self.Text1.get(1.0, tk.END)
-            with open("indexin", "w") as indx:
-                indx.write(x)
-                indx.close()
-            with open("indexin") as infile, open("indexing", 'w') as outfile:
-                for line in infile:
-                    if not line.strip(): continue  # skip the empty line
-                    outfile.write(line)
-            with open("indexing", "r") as ind:
-                x = ind.read().splitlines()
-                for line in x:
-                    if "print" in line:
-                        y = line
-
-            y = ""
-            with open("indexing", "r") as ind:
-                x = ind.read().splitlines()
-                for line in x:
-                    if "=" in line:
-                        y = line
-            with open("digit", "w") as dig:
-                dig.write(y)
-                dig.close()
-
-            with open("digit", "r") as digx:
-                gd = digx.read().replace("[", ' ').replace(",", ' ').replace("]", ' ')
-                result = [int(d) for d in re.findall(r'-?\d+', gd)]
-                arrass = np.asarray(result)
-                val = len(arrass) - 1
-
-            with open("indexing", "r") as indxx:
-                dd = indxx.read().splitlines()
-            for line in dd:
-                if "print" in line:
-                    result = [int(d) for d in re.findall(r'-?\d+', line)]
-                    vbn = str(result)
-            with open("pridigit", "w") as pri:
-                pri.write(vbn)
-                pri.close()
-
-            with open("pridigit", "r") as prii:
-                vbnh = prii.read().replace("[", " ").replace("]", " ")
-                res = int(vbnh)
-                val2 = val+1
-                res2 = -val2
-                stringaper = str(res)
-            if "-" in stringaper:
-                if res < res2:
-                    msg = ("Reverse index Higher appeared than Range. " + "\n")
-                    self.Text7.insert(1.0, msg)
-                    mssg = "Index value starts from 0 to " + str(val) +" and Reversed Index -1 to "+str(res2)+ "\n"
-                    self.Text7.insert(1.0, mssg)
-                    b += 1
-
-            if res > val:
-                msg = "Index value is invalid and greater than maximum index in array" + "\n"
-                self.Text7.insert(1.0, msg)
-                mssg = "Index value starts from 0 to " + str(val) + " and Reversed Index -1 to " + str(res2) + "\n"
-                self.Text7.insert(1.0, mssg)
-                b += 1
-
-
-            if b == 0:
-                mssg = "Array Index is logical Error Free" + "\n"
-                self.Text7.insert(1.0, mssg)
-                mssg = "Index value starts from 0 to " + str(val) + " and Reversed Index -1 to " + str(res2) + "\n"
-                self.Text7.insert(1.0, mssg)
-            print("Array Index calculation Time = "+str(time.time()-arraytime))
-
-        def comparingword():
-            lineList = list()
-            with open("mainfile", "w") as maf:
-                maf.write(self.Text1.get(1.0, tk.END))
-                maf.close()
-            with open("mainfile", "r") as f:
-                for line in f:
-                    if "print" not in line:
-                        lineList.append(line)
-
-                self.Text9.insert(1.0, lineList)
-                f.close()
-
-                with open("loop1", "w") as file1:
-                    file1.write(self.Text9.get(1.0, tk.END))
-                    self.Text9.delete(1.0, tk.END)
-                    file1.close()
-                    print("1. Done")
-            convert()
-
-        def convert():
-            print("2. Convert")
-            with open('loop1', 'r') as f:
-                data = f.read().replace('}', '')
-                dats = data.replace('{', '')
-                self.Text9.insert(1.0, dats)
-                xc = dats.split()
-                self.Text9.insert(1.0, xc)
-                fxc = open("single", "w")
-                fxc.write(self.Text9.get(1.0, tk.END))
-                fxc.close()
-                self.Text9.delete(1.0, tk.END)
-                print("2. Done ")
-                newtwo()
-
-        def newtwo():
-            print("3. New Two")
-            with open("single", "r") as fg:
-                a = fg.read().split()
-                b = []
-                for item in a:
-                    if item not in b:
-                        b.append(item)
-                    else:
-                        self.Text9.insert(1.0, item + " = ")
-                        fxcx = open("equal", "w")
-                        fxcx.write(self.Text9.get(1.0, tk.END))
-                        fxcx.close()
-                        break
-                        print(item)
-            self.Text9.delete(1.0, tk.END)
-            with open('single', 'r') as f:
-                data = f.read().split()
-                self.Text9.insert(1.0, data)
-                f.close()
-                print("3. Done")
-                matchvari()
-
-        def matchvari():
-            print("4. Match Variable")
-            digitalnum = open("single", "r")
-            dig = digitalnum.read()
-            x = [int(s) for s in dig.split() if s.isdigit()]
-            self.Text9.insert(1.0, x)
-            fxcx = open("digi", "w")
-            fxcx.write(self.Text9.get(1.0, tk.END))
-            fxcx.close()
-            self.Text9.delete(1.0, tk.END)
-            print("4. Done")
-            merging()
-
-        def merging():
-            print("5. Merging")
-            with open("digi", "r") as digi:
-                with open("equal", "r") as eqal:
-                    x = digi.read().split()
-                    y = eqal.read().splitlines()
-                    print(x)
-                    print(y)
-                    xarr = np.asanyarray(x)
-                    yarr = np.asanyarray(y)
-                    for line in yarr:
-                        for i in range(len(xarr)):
-                            x = " " + line + xarr[i]
-                            self.Text9.insert(1.0, x)
-                with open("vari", "w") as f:
-                    f.write(self.Text9.get(1.0, tk.END))
-                    f.close()
-                    self.Text9.delete(1.0, tk.END)
-                print("5. Done")
-            matchingvari()
-
-        def matchingvari():
-            print("6. Matching Varible")
-            with open('vari', 'r') as f:
-                data = f.read().replace('}', '')
-                dats = data.replace('{', ' ')
-                xc = dats.split()
-                self.Text9.insert(1.0, xc)
-                print(xc)
-                f.close()
-                with open('lineloop', 'w') as f:
-                    f.write(self.Text9.get(1.0, tk.END))
-                    f.close()
-                    self.Text9.delete(1.0, tk.END)
-                    print("6. Done")
-                    lineloop()
-
-        def lineloop():
-            print("7. line loop ")
-            with open("lineloop", "r") as f:
-                data = f.read().split()
-                arraynew = np.asanyarray(data)
-                x = len(data)
-                y = len(arraynew) - 1
-            c = 0
-            while c < y:
-                v = ""
-                v = arraynew[c]
-                c += 1
-                v = v + " " + arraynew[c]
-                c += 1
-                v = v + " " + arraynew[c]
-                c += 1
-                self.Text9.insert(1.0, v + "\n")
-
-            with open("seq", "w") as f:
-                f.write(self.Text9.get(1.0, tk.END))
-                self.Text9.delete(1.0, tk.END)
-                f.close()
-                print("7. Done")
-                matcingstring()
-
-        def matcingstring():
-            print("8. Matching String")
-            f1x = list()
-            f2x = list()
-            with open("loop1", "r") as f1:
-                with open("seq", "r") as f2:
-                    with open('match', 'w+') as outfile:
-                        data = f1.read().replace('}', '')
-                        dats = data.replace('{', '')
-                        dats = dats.splitlines()
-                        seqa = f2.read().splitlines()
-                        f1.close()
-                        f2.close()
-                        for line in dats:
-                            f1x.append(line)
-                        for line in seqa:
-                            f2x.append(line)
-                        for element in f2x:
-                            for element2 in f1x:
-                                if element == element2:
-                                    outfile.write(element + "\n")
-
-                    outfile.close()
-                    print("8. Done")
-                    loopmeaning()
-
-        def corecttest():
-            with open("match", "r") as maith:
-                d = maith.read().replace('"', "")
-                d = d.replace('[', '')
-                d = d.replace(']', '')
-                d = d.replace('{', '')
-                d = d.replace('}', '')
-                d = d.replace("'", '')
-                print("corrt")
-                print(d)
-                maith.close()
-            with open("match", "w") as mct:
-                mct.write(d)
-                mct.close()
-                loopmeaning()
-
-        def loopmeaning():
-            print("9. Loop Meaning")
-            with open("loop_find", "w") as lowrite:
-                with open("loop1", 'r') as f1:
-                    data = f1.read().replace('}', '')
-                    dats = data.replace('{', '')
-                    dats = dats.splitlines()
-                    for line in dats:
-                        print(line)
-                        if "while" in line:
-                            x = line + "\n"
-                            print(x)
-                            lowrite.write(x)
-                            lowrite.close()
-                            f1.close()
-                            print("9. Done")
-            loopinde()
-
-        itrtime = 0
-        def comparingloop():
-            itrtime = time.time()
-            print("10. Comparing Loop")
-            wr = ""
-            with open("loop_find", "r") as lowrite:
-                x = lowrite.read().split()
-                with open("match", "r") as matches:
-                    matche = matches.read().replace("[", "").split()
-                    arraynew = np.asanyarray(matche)
-                    print(x)
-                    print(matche)
-                    for word in x:
-                        for words in matche:
-                            if word in words:
-                                wr = word
-                                j = np.where(arraynew == wr)
-                                print(j)
-                                h = j[0]
-                                print(j[0])
-                                print(h)
-                                h += 2
-                                u = arraynew[h]
-                                lowrite.close()
-                                matches.close()
-                                arrayfianlreplace = np.asanyarray(x)
-                                for word in arrayfianlreplace:
-                                    if wr == word:
-                                        d = np.where(arrayfianlreplace == word)
-                                        h = d[0]
-                                        arrayfianlreplace[h] = u
-                                with open("replacedlooop", "w") as fe:
-                                    self.Text9.insert(1.0, arrayfianlreplace)
-                                    fe.write(self.Text9.get(1.0, tk.END))
-                                    fe.close()
-                print("10. Done")
-
-        def loopinde():
-            print("11. Loopinde")
-            condi = ""
-            with open("loop1", "r") as linde:
-                x = linde.read().split()
-                arrayy = np.asanyarray(x)
-                for i in range(len(x)):
-                    if "+=" == arrayy[i]:
-                        condi = "+"
-                for i in range(len(x)):
-                    if condi == "":
-                        if "-=" == arrayy[i]:
-                            condi = "-"
-                with open("condie", "w") as  coni:
-                    coni.write(condi)
-                    coni.close()
-                    print("11. Done")
-                    loopcondition()
-
-        def loopcondition():
-            print("12. Loop Condition")
-            with open("loop1", "r") as linde:
-                with open("condie", "r") as repl:
-                    data = linde.read().replace('}', '')
-                    dats = data.replace('{', '')
-                    x = dats.split()
-                    y = repl.readline()
-                    y = y + "="
-                    arrayay = np.asanyarray(x)
-                    ce = np.where(arrayay == y)
-                    h = ce[0]
-                    h += 1
-                    varie = arrayay[h]
-                    with open("match", "r") as matt:
-                        daa = matt.read().replace('}', '')
-                        daas = daa.replace('{', '')
-                        va = daas.split()
-                        arvaria4 = np.asanyarray(va)
-                    with open("equal", "r") as mat:
-                        da = mat.read().replace('}', '')
-                        das = da.replace('{', '')
-                        v = das.split()
-                        arvari6 = np.asanyarray(v)
-                        x = set(arvaria4).difference(arvari6)
-                        print(x)
-                        self.Text9.delete(1.0, tk.END)
-                        self.Text9.insert(1.0, x)
-                        with open("variea", "w") as var:
-                            var.write(self.Text9.get(1.0, tk.END))
-                            self.Text9.delete(1.0, tk.END)
-                            var.close()
-                            print("12. Done")
-                            loopst()
-
-        def loopst():
-            print("13. Loop ST")
-            with open("variea", "r") as vari:
-                x = vari.read()
-                x = x.replace("{", "")
-                x = x.replace("}", "")
-                x = x.replace("'", "")
-                y = x.replace(",", "")
-                y = y.split()
-                arew = np.asanyarray(y)
-                d = len(arew)
-
-                with open("match", "r") as matt:
-                    daa = matt.read().replace('}', '')
-                    daas = daa.replace('{', '')
-                    va = daas.split()
-                    arv = np.asanyarray(va)
-                    i = 0
-                    vao = ""
-                    va = ""
-                    v = ""
-                    while i < d:
-                        s = arew[i]
-                        xx = np.where(arv == s)
-                        xi = xx[0]
-                        vao = arv[xi]
-                        print(vao)
-                        xi -= 1
-                        va = arv[xi]
-                        print(va)
-                        xi -= 1
-                        v = arv[xi]
-                        print(v)
-                        i += 1
-
-                with open("start", "w") as ini:
-                    reser = np.asarray(vao)
-                    self.Text9.insert(1.0, reser[0])
-                    ini.write(self.Text9.get(1.0, tk.END))
-                    ini.close()
-                    self.Text9.delete(1.0, tk.END)
-                    incvalue()
-
-        def incvalue():
-            with open("condie", "r") as condi:
-                inc = condi.read()
-                with open("loop1", "r") as linde:
-                    x = linde.read().split()
-                    arrayy = np.asanyarray(x)
-                    condi.close()
-                    linde.close()
-                    h = ""
-                if inc == "+":
-                    val = inc + "="
-                    c = np.where(arrayy == val)
-                    f = c[0]
-                    f += 1
-                    h = arrayy[f]
-                    self.Text9.insert(1.0, h)
-                    self.Text9.insert(1.0, val)
-
-                if inc == "-":
-                    vl = inc + "="
-                    j = np.where(arrayy == vl)
-                    k = j[0]
-                    k += 1
-                    h = arrayy[k]
-                    self.Text9.insert(1.0, h)
-                    self.Text9.insert(1.0, vl)
-
-            with open("incval", "w") as ind:
-                ind.write(self.Text9.get(1.0, tk.END))
-                ind.close()
-                self.Text9.delete(1.0, tk.END)
-                matchwhiletest()
-
-        def matchwhiletest():
-            with open("loop_find", "r") as file:
-                x = file.read()
-                arr = np.asanyarray(re.findall(r'-?\d+', x))
-                for i in range(len(arr)):
-                    o = arr[i] + ":"
-                    if o in x:
-                        h = re.findall(r'-?\d+', o)
-                        self.Text9.insert(1.0, h)
-                        with open("true", "w") as tru:
-                            tru.write(self.Text9.get(1.0, tk.END))
-                            tru.close()
-                            self.Text9.delete(1.0, tk.END)
-            Loopcreation()
-
-        def Loopcreation():
-            print("Loop Creation")
-            self.Text9.delete(1.0, tk.END)
-            with open("start", "r") as ste:
-                x = ste.read()
-                x = x.replace("[", "").replace("]", "").replace("'", "")
-                newx = np.asarray(x)
-            with open("incval", "r") as invl:
-                y = invl.read()
-                y = y.replace("[", "").replace("]", "").replace("'", "").replace("=", " ")
-                y = y.split()
-                print(y)
-                arr = np.asanyarray(y)
-                a1 = int(x)
-                a2 = int(arr[1])
-                a3 = arr[0]
-                a3 = a3 + arr[1]
-                a3 = int(a3)
-                print(a3)
-                print(a1)
-                print(a2)
-                o = 0
-                xo = 0
-
-                if "+" in arr:
-                    t = a1
-                    while o < 12000:
-                        self.Text9.insert(1.0, t)
-                        self.Text9.insert(1.0, " ")
-                        t = t + a2
-                        o += 1
-
-                if "-" in arr:
-                    t = a1
-                    while o < 12000:
-                        self.Text9.insert(1.0, t)
-                        self.Text9.insert(1.0, " ")
-                        t = t + a3
-                        o += 1
-
-            with open("result", "w") as res:
-                res.write(self.Text9.get(1.0, tk.END))
-                self.Text9.delete(1.0, tk.END)
-                res.close()
-                findtheeqaution()
-
-        def findtheeqaution():
-            with open("loop_find", "r") as file:
-                x = file.read().split()
-                eql = np.asanyarray(x)
-                vx = ""
-
-                if "!=" in eql:
-                    vx = "!="
-
-                if "==" in eql:
-                    vx = "=="
-
-                if ">" in eql:
-                    vx = ">"
-
-                if "<" in eql:
-                    vx = "<"
-
-            self.Text9.insert(1.0, vx)
-            with  open("eqlsign", "w") as eqlsi:
-                eqlsi.write(self.Text9.get(1.0, tk.END))
-                eqlsi.close()
-                resultmatch()
-
-
-        def resultmatch():
-            self.Text9.delete(1.0, tk.END)
-            with open("result", "r") as resu:
-                x = resu.read().split()
-                arrayresult = np.asanyarray(x)
-                with open("true", "r") as tru:
-                    y = tru.read().split()
-                    arrayresult1 = np.asanyarray(y)
-                    print(arrayresult1)
-                    with open("eqlsign", "r") as condi:
-                        z = condi.read()
-
-
-            if ">" in z:
-                with open("start", "r") as ste:
-                    xe = ste.read()
-                    print(xe)
-                    xe = int(xe)
-                d = int(arrayresult1[0]) #testvalue
-                print(d)
-                g = int(arrayresult[0]) #inc value
-                print(g)
-                if xe > d:
-                    self.Text9.insert(1.0, "loop will run \n")
-                if xe == d:
-                    self.Text9.insert(1.0, "loop will not run \n")
-                elif g < d and g > 0:
-                    self.Text9.insert(1.0, "loop will not run \n")
-                elif g > d:
-                    self.Text9.insert(1.0, "loop will terminate \n")
-                elif g > 0 and 0 > d:
-                    self.Text9.insert(1.0, "Loop will never terminated \n")
-                else:
-                    d = int(arrayresult1[0])
-                    h = 0
-                    for i in range(len(arrayresult)):
-                        g = int(arrayresult[i])
-                        if g > d:
-                            h += 1
-                            break
-                    if h == 1:
-                        self.Text9.insert(1.0, "loop will terminate \n")
-                    if h == 0:
-                        self.Text9.insert(1.0, "loop will not terminate \n")
-                print(">_________________________________________________")
-
-            if '<' in z:
-                with open("start", "r") as ste:
-                    xe = ste.read()
-                    xe = int(xe)
-                d = int(arrayresult1[0])
-                g = int(arrayresult[11999])
-                if xe < d:
-                    self.Text9.insert(1.0, "loop will run \n")
-                if xe == d:
-                    self.Text9.insert(1.0, "loop will not run \n")
-                if g > d:
-                    self.Text9.insert(1.0, "loop will terminate \n")
-                if g < d:
-                    self.Text9.insert(1.0, "loop will not terminate \n")
-                if g > 0 and 0 >  d:
-                    self.Text9.insert(1.0, "Loop will never Run \n")
-                else:
-                    d = int(arrayresult1[0])
-                    h = 0
-                    for i in range(len(arrayresult)):
-                        g = int(arrayresult[i])
-                        if g < d:
-                            h += 1
-                            break
-                    if h == 0:
-                        self.Text9.insert(1.0,"loop will terminate \n")
-                    if h == 1:
-                        self.Text9.insert(1.0,"loop will not terminate \n")
-
-            if "==" in z:
-                with open("start", "r") as ste:
-                    xe = ste.read()
-                    xe = int(xe)
-                with open("true", "r") as tru:
-                    y = tru.read()
-                    y = int(y)
-                if y == xe:
-                    self.Text9.insert(1.0, "Loop will run once.")
-                else:
-                    self.Text9.insert(1.0, "Loop will not run because its running value not match with test value.")
-
-            if "!=" in z:
-                with open("start", "r") as ste:
-                    xe = ste.read()
-                    xe = int(xe)
-                with open("true", "r") as tru:
-                    y = tru.read()
-                    y = int(y)
-                if y == xe:
-                    self.Text9.insert(1.0, "Loop will not run.")
-
-                d = arrayresult1[0]
-                x = np.where(arrayresult == d)
-                with open("plufnal", "w") as plu:
-                    plu.write(str(arrayresult[x]))
-                    plu.close()
-                with open("pluial", "w") as plux:
-                    plux.write(str(d))
-                    plux.close()
-                with open("plufnal", "r") as pu:
-                    sd = pu.read().replace("[", "").replace("]", "").replace("'", "")
-                print("sd =", sd)
-                with open("pluial", "r") as pux:
-                    sdx = pux.read().replace("[", "").replace("]", "").replace("'", "")
-                    self.Text9.delete(1.0,tk.END)
-                    if sdx == sd:
-                        self.Text9.insert(1.0,"loop will terminate.")
-                    else:
-                        self.Text9.insert(1.0,"loop will not terminate.")
-            print("12000  Iteration Loop Teermination Time = "+str(time.time()-itrtime))
-
-        arrtime = 0
-        def findingsha():
-            arrtime = time.time()
-            x = self.Text1.get(1.0, tk.END)
-            with open("fingsha", "w") as findse:
-                findse.write(x)
-                findse.close()
-            with open("fingsha", "r") as f:
-                for line in f:
-                    if "/" in line:
-                        self.Text6.insert(1.0, line)
-                f.close()
-
-            with open("shalash", "w") as file1:
-                file1.write(self.Text6.get(1.0, tk.END))
-                file1.close()
-                self.Text6.delete(1.0, tk.END)
-                findedsha()
-
-        def findedsha():
-            with open("shalash", "r") as sha:
-                sh = sha.read().replace(" ", '').replace("=", "=(").replace("/", ")/")
-            with open("parent", "w") as par:
-                par.write(sh)
-                par.close()
-            readingfile()
-
-        def readingfile():
-            with open("fullstate", "w") as fulst:
-                fulst.write(self.Text1.get(1.0, tk.END))
-                fulst.close()
-            with open("fullstate", "r") as fsl:
-                xx = fsl.read()
-                for line in xx:
-                    if "/" not in line:
-                        xx = xx
-            xy = [int(s) for s in xx.split() if s.isdigit()]
-            arradd = np.asanyarray(xy)
-            z = sum(arradd)
-            l = len(arradd)
-            x = z / len(arradd)
-            self.Text6.insert(1.0, "Accurate Average is = " + str(x))
-            self.Text6.insert(1.0, "Numbers Counts = " + str(l) + "\n")
-            self.Text6.insert(1.0, "Total Sum is = " + str(z) + "\n")
-            self.Text6.insert(1.0," Input Values = " + str(arradd)+"\n")
-            print("Average Calculation Time = "+str(time.time()-arrtime))
-
-        logtime = 0
-        def infinityloop():
-            logtime = time.time()
-            x = self.Text1.get(1.0, tk.END)
-            self.Text9.delete(1.0, tk.END)
-            lineList = list()
-            with open("mainfle", "w") as maf:
-                maf.write(self.Text1.get(1.0, tk.END))
-                maf.close()
-                with open("mainfle", "r") as f:
-                    for line in f:
-                        if "print" not in line:
-                            lineList.append(line)
-                    self.Text10.insert(1.0, lineList)
-                    f.close()
-                with open("lop1", "w") as file1:
-                    file1.write(self.Text10.get(1.0, tk.END))
-                    self.Text10.delete(1.0, tk.END)
-                    file1.close()
-                    print("1. Done")
-                    conver()
-
-
-        def conver():
-            print("2. Convert")
-            with open('lop1', 'r') as f:
-                data = f.read().replace('}', '')
-                dats = data.replace('{', '')
-                self.Text10.insert(1.0, dats)
-                xc = dats.split()
-                self.Text9.insert(1.0, xc)
-                fxc = open("sigle", "w")
-                fxc.write(self.Text9.get(1.0, tk.END))
-                fxc.close()
-                self.Text9.delete(1.0, tk.END)
-                print("2. Done ")
-                newtw()
-
-        def newtw():
-            print("3. New Two")
-            with open("sigle", "r") as fg:
-                a = fg.read().split()
-                b = []
-                for item in a:
-                    if item not in b:
-                        b.append(item)
-                    else:
-                        self.Text9.insert(1.0, item + " = ")
-                        fxcx = open("equl", "w")
-                        fxcx.write(self.Text9.get(1.0, tk.END))
-                        fxcx.close()
-                        break
-                        print(item)
-            self.Text9.delete(1.0, tk.END)
-            with open('sigle', 'r') as f:
-                data = f.read().split()
-                self.Text9.insert(1.0, data)
-                f.close()
-                print("3. Done")
-                mathvari()
-
-        def mathvari():
-            print("4. Match Variable")
-            digitalnum = open("sigle", "r")
-            dig = digitalnum.read()
-            x = [int(s) for s in dig.split() if s.isdigit()]
-            self.Text9.insert(1.0, x)
-            fxcx = open("dii", "w")
-            fxcx.write(self.Text9.get(1.0, tk.END))
-            fxcx.close()
-            self.Text9.delete(1.0, tk.END)
-            print("4. Done")
-            meging()
-
-        def meging():
-            print("5. Merging")
-            with open("dii", "r") as digi:
-                with open("equl", "r") as eqal:
-                    x = digi.read().split()
-                    y = eqal.read().splitlines()
-                    print(x)
-                    print(y)
-                    xarr = np.asanyarray(x)
-                    yarr = np.asanyarray(y)
-                    for line in yarr:
-                        for i in range(len(xarr)):
-                            x = " " + line + xarr[i]
-                            self.Text10.insert(1.0, x)
-                with open("varri", "w") as f:
-                    f.write(self.Text10.get(1.0, tk.END))
-                    f.close()
-                    self.Text10.delete(1.0, tk.END)
-                print("5. Done")
-            mtchingvari()
-
-        def mtchingvari():
-            print("6. Matching Varible")
-            with open('varri', 'r') as f:
-                data = f.read().replace('}', '')
-                dats = data.replace('{', ' ')
-                xc = dats.split()
-                self.Text9.insert(1.0, xc)
-                print(xc)
-                f.close()
-                with open('linloop', 'w') as f:
-                    f.write(self.Text9.get(1.0, tk.END))
-                    f.close()
-                    self.Text9.delete(1.0, tk.END)
-                    print("6. Done")
-                    linelop()
-
-        def linelop():
-            with open("linloop", "r") as f:
-                data = f.read().split()
-                arraynew = np.asanyarray(data)
-                x = len(data)
-                y = len(arraynew) - 1
-            c = 0
-            while c < y:
-                v = ""
-                v = arraynew[c]
-                c += 1
-                v = v + " " + arraynew[c]
-                c += 1
-                v = v + " " + arraynew[c]
-                c += 1
-                self.Text9.insert(1.0, v + "\n")
-
-            with open("seqa", "w") as f:
-                f.write(self.Text9.get(1.0, tk.END))
-                self.Text9.delete(1.0, tk.END)
-                f.close()
-                print("7. Done")
-                matcingtring()
-
-        def matcingtring():
-            print("8. Matching String")
-            f1x = list()
-            f2x = list()
-            with open("lop1", "r") as f1:
-                with open("seqa", "r") as f2:
-                    with open('matcha', 'w') as outfile:
-                        data = f1.read().replace('}', '')
-                        dats = data.replace('{', '')
-                        dats = dats.splitlines()
-                        seqa = f2.read().splitlines()
-                        f1.close()
-                        f2.close()
-                        for line in dats:
-                            f1x.append(line)
-                        for line in seqa:
-                            f2x.append(line)
-                        for element in f2x:
-                            for element2 in f1x:
-                                if element == element2:
-                                    outfile.write(element + "\n")
-
-                    outfile.close()
-                    print("8. Done")
-                    oopmeaning()
-
-        def oopmeaning():
-            print("9. Loop Meaning")
-            with open("loop_fin", "w") as lowrite:
-                with open("lop1", 'r') as f1:
-                    data = f1.read().replace('}', '')
-                    dats = data.replace('{', '')
-                    dats = dats.splitlines()
-                    for line in dats:
-                        print(line)
-                        if "while" in line:
-                            x = line + "\n"
-                            print(x)
-                            lowrite.write(x)
-                            lowrite.close()
-                            f1.close()
-                            print("9. Done")
-            loopnde()
-
-        def loopnde():
-            condi = ""
-            with open("lop1", "r") as linde:
-                x = linde.read().split()
-                arrayy = np.asanyarray(x)
-                for i in range(len(x)):
-                    if "+=" == arrayy[i]:
-                        condi = "+"
-                for i in range(len(x)):
-                    if condi == "":
-                        if "-=" == arrayy[i]:
-                            condi = "-"
-                with open("conde", "w") as  coni:
-                    coni.write(condi)
-                    coni.close()
-                    print("11. Done")
-                    loopondition()
-
-        def loopondition():
-            print("12. Loop Condition")
-            with open("lop1", "r") as linde:
-                with open("conde", "r") as repl:
-                    data = linde.read().replace('}', '')
-                    dats = data.replace('{', '')
-                    x = dats.split()
-                    y = repl.readline()
-                    y = y + "="
-                    arrayay = np.asanyarray(x)
-                    ce = np.where(arrayay == y)
-                    h = ce[0]
-                    h += 1
-                    varie = arrayay[h]
-                    with open("matcha", "r") as matt:
-                        daa = matt.read().replace('}', '')
-                        daas = daa.replace('{', '')
-                        va = daas.split()
-                        arvaria4 = np.asanyarray(va)
-                    with open("equl", "r") as mat:
-                        da = mat.read().replace('}', '')
-                        das = da.replace('{', '')
-                        v = das.split()
-                        arvari6 = np.asanyarray(v)
-                        x = set(arvaria4).difference(arvari6)
-                        print(x)
-                        self.Text9.delete(1.0, tk.END)
-                        self.Text9.insert(1.0, x)
-                        with open("varie", "w") as var:
-                            var.write(self.Text9.get(1.0, tk.END))
-                            self.Text9.delete(1.0, tk.END)
-                            var.close()
-                            print("12. Done")
-                            loopt()
-
-        def loopt():
-            print("13. Loop ST")
-            with open("varie", "r") as vari:
-                x = vari.read()
-                x = x.replace("{", "")
-                x = x.replace("}", "")
-                x = x.replace("'", "")
-                y = x.replace(",", "")
-                y = y.split()
-                arew = np.asanyarray(y)
-                d = len(arew)
-
-                with open("matcha", "r") as matt:
-                    daa = matt.read().replace('}', '')
-                    daas = daa.replace('{', '')
-                    va = daas.split()
-                    arv = np.asanyarray(va)
-                    i = 0
-                    vao = ""
-                    va = ""
-                    v = ""
-                    while i < d:
-                        s = arew[i]
-                        xx = np.where(arv == s)
-                        xi = xx[0]
-                        vao = arv[xi]
-                        print(vao)
-                        xi -= 1
-                        va = arv[xi]
-                        print(va)
-                        xi -= 1
-                        v = arv[xi]
-                        print(v)
-                        i += 1
-
-                with open("starta", "w") as ini:
-                    reser = np.asarray(vao)
-                    self.Text9.insert(1.0, reser[0])
-                    ini.write(self.Text9.get(1.0, tk.END))
-                    ini.close()
-                    self.Text9.delete(1.0, tk.END)
-                    incalue()
-
-        def incalue():
-            with open("conde", "r") as condi:
-                inc = condi.read()
-                with open("lop1", "r") as linde:
-                    x = linde.read().split()
-                    arrayy = np.asanyarray(x)
-                    condi.close()
-                    linde.close()
-                    h = ""
-                if inc == "+":
-                    val = inc + "="
-                    c = np.where(arrayy == val)
-                    f = c[0]
-                    f += 1
-                    h = arrayy[f]
-                    self.Text9.insert(1.0, h)
-                    self.Text9.insert(1.0, val)
-
-                if inc == "-":
-                    vl = inc + "="
-                    j = np.where(arrayy == vl)
-                    k = j[0]
-                    k += 1
-                    h = arrayy[k]
-                    self.Text9.insert(1.0, h)
-                    self.Text9.insert(1.0, vl)
-
-            with open("incvl", "w") as ind:
-                ind.write(self.Text9.get(1.0, tk.END))
-                ind.close()
-                self.Text9.delete(1.0, tk.END)
-                matchhiletest()
-
-        def matchhiletest():
-            with open("loop_fin", "r") as file:
-                x = file.read()
-                arr = np.asanyarray(re.findall(r'-?\d+', x))
-                for i in range(len(arr)):
-                    o = arr[i] + ":"
-                    if o in x:
-                        h = re.findall(r'-?\d+', o)
-                        self.Text9.insert(1.0, h)
-                        print("true", h)
-                        with open("tre", "w") as tru:
-                            tru.write(self.Text9.get(1.0, tk.END))
-                            tru.close()
-                            self.Text9.delete(1.0, tk.END)
-            fintheeqaution()
-
-        def fintheeqaution():
-            with open("loop_fin", "r") as file:
-                x = file.read().split()
-                eql = np.asanyarray(x)
-                vx = ""
-
-                if "!=" in eql:
-                    vx = "!="
-
-                if "==" in eql:
-                    vx = "=="
-
-                if ">" in eql:
-                    vx = ">"
-
-                if "<" in eql:
-                    vx = "<"
-
-            self.Text10.insert(1.0, vx)
-            with  open("eqlign", "w") as eqlsi:
-                eqlsi.write(self.Text10.get(1.0, tk.END))
-                eqlsi.close()
-                self.Text9.delete(1.0, tk.END)
-            loopindection()
-
-        def loopindection():
-            with open("incvl", "r") as incra:
-                incra = incra.read()
-            with open("starta", "r") as start:
-                start = start.read()
-            with open("tre", "r") as true:
-                true = true.read()
-            with open("eqlign", "r") as eqlsign:
-                eqlsign = eqlsign.read()
-            self.Text10.delete(1.0, tk.END)
-            incra = incra.replace("=", "").replace("'", "").replace("[", "").replace("]", "")
-            incra = int(incra)
-            start = int(start)
-            true = int(true)
-            xx = start + incra
-            xxx = start + incra + incra
-
-            if start == true:
-                self.Text10.insert(1.0, "Starting Value Is Equal to Test Value \n")
-                if start == true and "==" in eqlsign:
-                    self.Text10.insert(1.0, "1) == Loop will run once but not goes to infinity\n")
-                if start == true and "!=" in eqlsign:
-                    self.Text10.insert(1.0, "2) != Loop will not run\n")
-                if start == true and ">" in eqlsign:
-                    self.Text10.insert(1.0, "3) > Loop will not run\n")
-                if start == true and "<" in eqlsign:
-                    self.Text10.insert(1.0, "4) < Loop will not run\n")
-                if start > true and start == true:
-                    self.Text10.insert(1.0, "5) > Loop will not goes to infinity\n")
-
-            if xx == true:
-                if xx == true and "==" in eqlsign:
-                    self.Text10.insert(1.0, "7) == Loop will not run\n")
-                if xx == true and "!=" in eqlsign:
-                    self.Text10.insert(1.0, "8)!= Loop will run once\n")
-                if xx > true and ">" in eqlsign:
-                    self.Text10.insert(1.0, "9) > Loop will not run\n")
-                if xx < true and "<" in eqlsign:
-                    self.Text10.insert(1.0, "10) < Loop will run once\n")
-
-            if xxx == true:
-                if xxx == true and "==" in eqlsign:
-                    self.Text10.insert(1.0, "7) == Loop will not run\n")
-                if xxx == true and "!=" in eqlsign:
-                    self.Text10.insert(1.0, "8)!= Loop will run once\n")
-                if xxx > true and ">" in eqlsign:
-                    self.Text10.insert(1.0, "9) > Loop will not run\n")
-                if xxx < true and "<" in eqlsign:
-                    self.Text10.insert(1.0, "10) < Loop will run once\n")
-
-            if start == incra:
-                s = start + incra
-                if start != true and "==" in eqlsign:
-                    self.Text10.insert(1.0, "11) == A Loop will not run\n")
-                if start != true and "!=" in eqlsign:
-                    self.Text10.insert(1.0, "11) != A Loop will not run\n")
-                if (true % s) == 0 and  "!=" in eqlsign:
-                    self.Text10.insert(1.0, "12) A != Loop will not goes to infinity\n")
-                if (true % s) == 0 and "<" in eqlsign:
-                    self.Text10.insert(1.0, "13) A Loop will not goes to infinity\n")
-                if (true % s) == 0 and ">" in eqlsign:
-                    self.Text10.insert(1.0, "14) A Loop will not goes to infinity\n")
-
-                if (true % s) == 1 and "==" in eqlsign:
-                    self.Text10.insert(1.0, "11)  B == A Loop will not goes to infinity\n")
-                if (true % s) != 1 and "!=" in eqlsign:
-                    self.Text10.insert(1.0, "12) B != Loop will goes to infinity\n")
-
-                if (true % s) == 1 and "<" in eqlsign:
-                    self.Text10.insert(1.0, "13) B Loop will not goes to infinity\n")
-                if (true % s) == 1 and ">" in eqlsign:
-                    self.Text10.insert(1.0, "14) B Loop will not run\n")
-
-            if start and incra == 1:
-                if start == true and "==" in eqlsign:
-                    self.Text10.insert(1.0, "15) C == Loop will run once\n")
-                if (true % 1) == 0 and "<" in eqlsign:
-                    self.Text10.insert(1.0, "15) C  Loop will not goes to infinity\n")
-                if (true % 1) == 0 and eqlsign == ">":
-                    self.Text10.insert(1.0, "15) C  Loop will not goes to infinity\n")
-                if (true % 1) == 0 and eqlsign == "!=":
-                    self.Text10.insert(1.0, "16) C Loop will not goes to infinity\n")
-            if start > 0 and incra < 0 and true < 0:
-                    self.Text10.insert(1.0, "19) Loop will goes to infinity\n")
-            if start > 0 and incra > 0 and true < 0:
-                    self.Text10.insert(1.0, "20) Loop will goes to infinity\n")
-            if start < 0 and incra > 0 and true < 0:
-                    self.Text10.insert(1.0, "22) Loop will goes to infinity\n")
-            if start > 0 and incra > 0 and true < 0:
-                    self.Text10.insert(1.0, "23) Loop will goes to infinity\n")
-            if start < 0 and incra < 0 and true > 0:
-                    self.Text10.insert(1.0, "24) Loop will goes to infinity\n")
-            print("Logical Infinity Detection Time = "+str(time.time()-logtime))
-
-        self.menubar = tk.Menu(top,font="TkMenuFont",bg=_bgcolor,fg=_fgcolor)
-        top.configure(menu = self.menubar)
-
-        self.sub_menu = tk.Menu(top,tearoff=0)
-        self.menubar.add_cascade(menu=self.sub_menu,
-                activebackground="#ececec",
-                activeforeground="#000000",
-                background="#d9d9d9",
-                font="TkMenuFont",
-                foreground="#000000",
-                label="File")
-        self.sub_menu.add_command(
-                activebackground="#ececec",
-                activeforeground="#000000",
-                background="#d9d9d9",
-                font="TkMenuFont",
-                foreground="#000000",
-                label="New", command= newFile)
-        self.sub_menu.add_command(
-                activebackground="#ececec",
-                activeforeground="#000000",
-                background="#d9d9d9",
-                font="TkMenuFont",
-                foreground="#000000",
-                label="Open",command = openFile)
-        self.sub_menu.add_command(
-                activebackground="#ececec",
-                activeforeground="#000000",
-                background="#d9d9d9",
-                font="TkMenuFont",
-                foreground="#000000",
-                label="Save")
-        self.sub_menu.add_command(
-                activebackground="#ececec",
-                activeforeground="#000000",
-                background="#d9d9d9",
-                font="TkMenuFont",
-                foreground="#000000",
-                label="Exit",command= quit)
-
-        self.Text2 = tk.Text(top)
-        self.Text2.place(relx=0.366, rely=0.036, relheight=0.108, relwidth=0.318)
-        self.Text2.configure(background="white")
-        self.Text2.configure(font="TkTextFont")
-        self.Text2.configure(foreground="black")
-        self.Text2.configure(highlightbackground="#d9d9d9")
-        self.Text2.configure(highlightcolor="black")
-        self.Text2.configure(insertbackground="black")
-        self.Text2.configure(selectbackground="#c4c4c4")
-        self.Text2.configure(selectforeground="black")
-        self.Text2.configure(width=434)
-        self.Text2.configure(wrap="word")
-
-
-        self.Text3 = tk.Text(top)
-        self.Text3.place(relx=0.688, rely=0.036, relheight=0.108, relwidth=0.303)
-
-        self.Text3.configure(background="white")
-        self.Text3.configure(font="TkTextFont")
-        self.Text3.configure(foreground="black")
-        self.Text3.configure(highlightbackground="#d9d9d9")
-        self.Text3.configure(highlightcolor="black")
-        self.Text3.configure(insertbackground="black")
-        self.Text3.configure(selectbackground="#c4c4c4")
-        self.Text3.configure(selectforeground="black")
-        self.Text3.configure(width=414)
-        self.Text3.configure(wrap="word")
-
-        self.Text4 = tk.Text(top)
-        self.Text4.place(relx=0.366, rely=0.175, relheight=0.123, relwidth=0.318)
-
-        self.Text4.configure(background="white")
-        self.Text4.configure(font="TkTextFont")
-        self.Text4.configure(foreground="black")
-        self.Text4.configure(highlightbackground="#d9d9d9")
-        self.Text4.configure(highlightcolor="black")
-        self.Text4.configure(insertbackground="black")
-        self.Text4.configure(selectbackground="#c4c4c4")
-        self.Text4.configure(selectforeground="black")
-        self.Text4.configure(width=434)
-        self.Text4.configure(wrap="word")
-
-        self.Text5 = tk.Text(top)
-        self.Text5.place(relx=0.688, rely=0.175, relheight=0.123, relwidth=0.303)
-
-        self.Text5.configure(background="white")
-        self.Text5.configure(font="TkTextFont")
-        self.Text5.configure(foreground="black")
-        self.Text5.configure(highlightbackground="#d9d9d9")
-        self.Text5.configure(highlightcolor="black")
-        self.Text5.configure(insertbackground="black")
-        self.Text5.configure(selectbackground="#c4c4c4")
-        self.Text5.configure(selectforeground="black")
-        self.Text5.configure(width=414)
-        self.Text5.configure(wrap="word")
-
-        self.Text6 = tk.Text(top)
-        self.Text6.place(relx=0.366, rely=0.336, relheight=0.108, relwidth=0.318)
-
-        self.Text6.configure(background="white")
-        self.Text6.configure(font="TkTextFont")
-        self.Text6.configure(foreground="black")
-        self.Text6.configure(highlightbackground="#d9d9d9")
-        self.Text6.configure(highlightcolor="black")
-        self.Text6.configure(insertbackground="black")
-        self.Text6.configure(selectbackground="#c4c4c4")
-        self.Text6.configure(selectforeground="black")
-        self.Text6.configure(width=434)
-        self.Text6.configure(wrap="word")
-
-        self.Text7 = tk.Text(top)
-        self.Text7.place(relx=0.688, rely=0.336, relheight=0.108, relwidth=0.303)
-
-        self.Text7.configure(background="white")
-        self.Text7.configure(font="TkTextFont")
-        self.Text7.configure(foreground="black")
-        self.Text7.configure(highlightbackground="#d9d9d9")
-        self.Text7.configure(highlightcolor="black")
-        self.Text7.configure(insertbackground="black")
-        self.Text7.configure(selectbackground="#c4c4c4")
-        self.Text7.configure(selectforeground="black")
-        self.Text7.configure(width=414)
-        self.Text7.configure(wrap="word")
-
-        self.Text8 = tk.Text(top)
-        self.Text8.place(relx=0.366, rely=0.474, relheight=0.239, relwidth=0.625)
-
-        self.Text8.configure(background="white")
-        self.Text8.configure(font="TkTextFont")
-        self.Text8.configure(foreground="black")
-        self.Text8.configure(highlightbackground="#d9d9d9")
-        self.Text8.configure(highlightcolor="black")
-        self.Text8.configure(insertbackground="black")
-        self.Text8.configure(selectbackground="#c4c4c4")
-        self.Text8.configure(selectforeground="black")
-        self.Text8.configure(width=854)
-        self.Text8.configure(wrap="word")
-
-        self.Text9 = tk.Text(top)
-        self.Text9.place(relx=0.366, rely=0.737, relheight=0.21, relwidth=0.625)
-        self.Text9.configure(background="white")
-        self.Text9.configure(font="TkTextFont")
-        self.Text9.configure(foreground="black")
-        self.Text9.configure(highlightbackground="#d9d9d9")
-        self.Text9.configure(highlightcolor="black")
-        self.Text9.configure(insertbackground="black")
-        self.Text9.configure(selectbackground="#c4c4c4")
-        self.Text9.configure(selectforeground="black")
-        self.Text9.configure(width=854)
-        self.Text9.configure(wrap="word")
-
-        self.Label1 = tk.Label(top)
-        self.Label1.place(relx=0.366, rely=0.0, height=21, width=434)
-        self.Label1.configure(activebackground="#f9f9f9")
-        self.Label1.configure(activeforeground="black")
-        self.Label1.configure(background="#d9d9d9")
-        self.Label1.configure(disabledforeground="#a3a3a3")
-        self.Label1.configure(foreground="#000000")
-        self.Label1.configure(highlightbackground="#d9d9d9")
-        self.Label1.configure(highlightcolor="black")
-        self.Label1.configure(text='''Unused Garbage Variable(s) :''')
-
-        self.Label2 = tk.Label(top)
-        self.Label2.place(relx=0.362, rely=0.146, height=21, width=434)
-        self.Label2.configure(activebackground="#f9f9f9")
-        self.Label2.configure(activeforeground="black")
-        self.Label2.configure(background="#d9d9d9")
-        self.Label2.configure(disabledforeground="#a3a3a3")
-        self.Label2.configure(foreground="#000000")
-        self.Label2.configure(highlightbackground="#d9d9d9")
-        self.Label2.configure(highlightcolor="black")
-        self.Label2.configure(text='''Duplicate \ Unbeneficial line(s) :''')
-
-        self.Label3 = tk.Label(top)
-        self.Label3.place(relx=0.362, rely=0.299, height=21, width=434)
-        self.Label3.configure(activebackground="#f9f9f9")
-        self.Label3.configure(activeforeground="black")
-        self.Label3.configure(background="#d9d9d9")
-        self.Label3.configure(disabledforeground="#a3a3a3")
-        self.Label3.configure(foreground="#000000")
-        self.Label3.configure(highlightbackground="#d9d9d9")
-        self.Label3.configure(highlightcolor="black")
-        self.Label3.configure(text='''Average Missing Parentheses :''')
-
-        self.Label4 = tk.Label(top)
-        self.Label4.place(relx=0.362, rely=0.445, height=21, width=854)
-        self.Label4.configure(activebackground="#f9f9f9")
-        self.Label4.configure(activeforeground="black")
-        self.Label4.configure(background="#d9d9d9")
-        self.Label4.configure(disabledforeground="#a3a3a3")
-        self.Label4.configure(foreground="#000000")
-        self.Label4.configure(highlightbackground="#d9d9d9")
-        self.Label4.configure(highlightcolor="black")
-        self.Label4.configure(text='''Variable Value Reassigned :''')
-
-        self.Label5 = tk.Label(top)
-        self.Label5.place(relx=0.688, rely=0.0, height=21, width=414)
-        self.Label5.configure(activebackground="#f9f9f9")
-        self.Label5.configure(activeforeground="black")
-        self.Label5.configure(background="#d9d9d9")
-        self.Label5.configure(disabledforeground="#a3a3a3")
-        self.Label5.configure(foreground="#000000")
-        self.Label5.configure(highlightbackground="#d9d9d9")
-        self.Label5.configure(highlightcolor="black")
-        self.Label5.configure(text='''Removed Variable(s) :''')
-
-        self.Label6 = tk.Label(top)
-        self.Label6.place(relx=0.688, rely=0.146, height=21, width=414)
-        self.Label6.configure(activebackground="#f9f9f9")
-        self.Label6.configure(activeforeground="black")
-        self.Label6.configure(background="#d9d9d9")
-        self.Label6.configure(disabledforeground="#a3a3a3")
-        self.Label6.configure(foreground="#000000")
-        self.Label6.configure(highlightbackground="#d9d9d9")
-        self.Label6.configure(highlightcolor="black")
-        self.Label6.configure(text='''Duplication Removed :''')
-
-        self.Label7 = tk.Label(top)
-        self.Label7.place(relx=0.684, rely=0.299, height=21, width=414)
-        self.Label7.configure(activebackground="#f9f9f9")
-        self.Label7.configure(activeforeground="black")
-        self.Label7.configure(background="#d9d9d9")
-        self.Label7.configure(disabledforeground="#a3a3a3")
-        self.Label7.configure(foreground="#000000")
-        self.Label7.configure(highlightbackground="#d9d9d9")
-        self.Label7.configure(highlightcolor="black")
-        self.Label7.configure(text='''Array Index(es) Evaluation :''')
-
-        self.Label8 = tk.Label(top)
-        self.Label8.place(relx=0.362, rely=0.708, height=21, width=854)
-        self.Label8.configure(activebackground="#f9f9f9")
-        self.Label8.configure(activeforeground="black")
-        self.Label8.configure(background="#d9d9d9")
-        self.Label8.configure(disabledforeground="#a3a3a3")
-        self.Label8.configure(foreground="#000000")
-        self.Label8.configure(highlightbackground="#d9d9d9")
-        self.Label8.configure(highlightcolor="black")
-        self.Label8.configure(text='''Loop Pre-Execution Results :''')
-
-        self.TSeparator1 = ttk.Separator(top)
-        self.TSeparator1.place(relx=0.359, rely=0.036, relheight=0.905)
-        self.TSeparator1.configure(orient="vertical")
-
-        self.Entry1 = tk.Entry(top)
-        self.Entry1.place(relx=0.004, rely=0.036,height=70, relwidth=0.347)
-        self.Entry1.configure(background="white")
-        self.Entry1.configure(disabledforeground="#a3a3a3")
-        self.Entry1.configure(font="TkFixedFont")
-        self.Entry1.configure(foreground="#000000")
-        self.Entry1.configure(highlightbackground="#d9d9d9")
-        self.Entry1.configure(highlightcolor="black")
-        self.Entry1.configure(insertbackground="black")
-        self.Entry1.configure(selectbackground="#c4c4c4")
-        self.Entry1.configure(selectforeground="black")
-        self.Entry1.configure(width=474)
-        self.Entry1.bind("<Key>",keyboardkeypressed)
-
-        self.Label9 = tk.Label(top)
-        self.Label9.place(relx=0.007, rely=0.0, height=21, width=474)
-        self.Label9.configure(activebackground="#f9f9f9")
-        self.Label9.configure(activeforeground="black")
-        self.Label9.configure(background="#d9d9d9")
-        self.Label9.configure(disabledforeground="#a3a3a3")
-        self.Label9.configure(foreground="#000000")
-        self.Label9.configure(highlightbackground="#d9d9d9")
-        self.Label9.configure(highlightcolor="black")
-        self.Label9.configure(text='''Live Development :''')
-
-        self.Text1 = tk.Text(top)
-        #self.Text1.place(relx=0.007, rely=0.182, relheight=0.765, relwidth=0.347)
-        self.Text1.place(relx=0.007, rely=0.217, relheight=0.533, relwidth=0.347)
-
-        self.Text1.configure(background="white")
-        self.Text1.configure(font="TkTextFont")
-        self.Text1.configure(foreground="black")
-        self.Text1.configure(highlightbackground="#d9d9d9")
-        self.Text1.configure(highlightcolor="black")
-        self.Text1.configure(insertbackground="black")
-        self.Text1.configure(selectbackground="#c4c4c4")
-        self.Text1.configure(selectforeground="black")
-        self.Text1.configure(width=474)
-        self.Text1.configure(wrap="word")
-
-        self.Label10 = tk.Label(top)
-        self.Label10.place(relx=0.007, rely=0.146, height=21, width=474)
-        self.Label10.configure(background="#d9d9d9")
-        self.Label10.configure(disabledforeground="#a3a3a3")
-        self.Label10.configure(foreground="#000000")
-        self.Label10.configure(text='''Working Sheet :''')
-        self.Label10.configure(width=474)
-
-        self.Label9 = tk.Label(top)
-        self.Label9.place(relx=0.007, rely=0.737, height=21, width=474)
-        self.Label9.configure(background="#d9d9d9")
-        self.Label9.configure(disabledforeground="#a3a3a3")
-        self.Label9.configure(foreground="#000000")
-        self.Label9.configure(text='''Logical Pre-Execution Result :''')
-        self.Label9.configure(width=474)
-
-        self.Text10 = tk.Text(top)
-        self.Text10.place(relx=0.007, rely=0.767, relheight=0.217, relwidth = 0.347)
-        self.Text10.configure(background="white")
-        self.Text10.configure(font="TkTextFont")
-        self.Text10.configure(foreground="black")
-        self.Text10.configure(highlightbackground="#d9d9d9")
-        self.Text10.configure(highlightcolor="black")
-        self.Text10.configure(insertbackground="black")
-        self.Text10.configure(selectbackground="#c4c4c4")
-        self.Text10.configure(selectforeground="black")
-        self.Text10.configure(width=474) #474
-        self.Text10.configure(wrap="word")
-
-        menu = tk.Menu(root, tearoff=0)
-        menu.add_command(label="Clean Results Field(s) ", command=cleanfield)
-        menu.add_command(label="Delete Existing Code File", command=deltextfile)
-        menu.add_command(label="Clean Results Field(s) and Delete Code File", command=twdel)
-        menu.add_separator()
-        menu.add_command(label="1.  While Scope Inspection", command=comparingword)
-        menu.add_command(label="2.  Average Missing Parentheses", command=findingsha)
-        menu.add_command(label="3.  Array Indexing", command=indexarray)
-        menu.add_command(label="4.  Unused Variable", command=variable)
-        menu.add_command(label="5.  Removing Unused Variable(s)", command = removeunvariable)
-        menu.add_command(label="6.  Duplicate Line", command=duplicate)
-        menu.add_command(label="7.  Variable Value Reassigned", command=reassigning)
-        menu.add_command(label="8.  Removing Elements",command=removingelement)
-        menu.add_command(label="9.  Infinity Loop Detection",command =infinityloop)
-
-        top.bind("<Button-3>", popup)
-
-if __name__ == '__main__':
-    vp_start_gui()
-
-
-
-
-
+                content = "No problems found by the current checks."
+        self.jump_button.state(["!disabled" if finding else "disabled"])
+        self.detail.configure(state="normal")
+        self.detail.delete("1.0", "end")
+        self.detail.insert("1.0", content)
+        if finding and finding.suggestion:
+            self.detail.insert("end", "\n\nSuggestion\n", "suggestion", finding.suggestion, ())
+        self.detail.configure(state="disabled")
+
+    def _open_clicked_finding(self, event):
+        row = self.results.identify_row(event.y)
+        if row:
+            self.results.selection_set(row)
+            return self._jump_to_source()
+
+    def _jump_to_source(self, _event=None):
+        finding = self._selected_finding()
+        if finding:
+            position = self._source_index(finding.line, finding.column - 1)
+            self.editor.mark_set("insert", position)
+            self.editor.see(position)
+            self.editor.focus_set()
+            self._update_cursor()
+        return "break"
+
+    def _set_document(self, source="", path=None, encoding="utf-8", newline="\n", unsaved=False):
+        self.path = path
+        self.encoding = encoding
+        self.newline = newline
+        first_indented_line = next((line for line in source.split("\n") if line[:1] in (" ", "\t") and line.strip()), "")
+        self.indent_unit = "\t" if first_indented_line.startswith("\t") else "    "
+        self.saved_source = "" if unsaved else source
+        self.dirty = unsaved
+        self.editor.delete("1.0", "end")
+        self.editor.insert("1.0", source)
+        self.editor.edit_reset()
+        self.editor.edit_modified(False)
+        self.editor.mark_set("insert", "1.0")
+        self.editor.see("1.0")
+        self._update_document_label()
+        self._update_cursor()
+        self._queue_gutter()
+        self._invalidate_results()
+        self.editor.focus_set()
+        self.run_analysis()
+
+    def _confirm_discard(self):
+        if self._source() == self.saved_source:
+            return True
+        save_first = messagebox.askyesnocancel(
+            "Unsaved changes", "Save your changes before continuing?", parent=self.top
+        )
+        if save_first is None:
+            return False
+        return self.save() if save_first else True
+
+    def new(self):
+        if self._confirm_discard():
+            self._set_document()
+
+    def load_example(self):
+        if self._confirm_discard():
+            self._set_document(EXAMPLE, unsaved=True)
+
+    def open(self):
+        choice = filedialog.askopenfilename(parent=self.top, title="Open Python file", filetypes=FILE_TYPES)
+        if choice:
+            self.open_path(Path(choice))
+
+    def open_path(self, path):
+        path = Path(path).absolute()
+        try:
+            source, encoding, newline = read_source(path)
+        except (OSError, UnicodeError, SyntaxError, LookupError) as error:
+            messagebox.showerror("Could not open file", str(error), parent=self.top)
+            return False
+        if not self._confirm_discard():
+            return False
+        # A save from the confirmation dialog may have updated this same file.
+        if path == self.path:
+            try:
+                source, encoding, newline = read_source(path)
+            except (OSError, UnicodeError, SyntaxError, LookupError) as error:
+                messagebox.showerror("Could not open file", str(error), parent=self.top)
+                return False
+        self._set_document(source, path, encoding, newline)
+        return True
+
+    def save(self):
+        if self.path is None:
+            return self.save_as()
+        return self._save_to(self.path)
+
+    def save_as(self):
+        options = {"initialdir": self.path.parent, "initialfile": self.path.name} if self.path else {}
+        choice = filedialog.asksaveasfilename(
+            parent=self.top, title="Save Python file", filetypes=FILE_TYPES, defaultextension=".py", **options
+        )
+        return self._save_to(Path(choice)) if choice else False
+
+    def _save_to(self, path):
+        path = Path(path).absolute()
+        source = self._source()
+        if source == self.saved_source and path == self.path:
+            self.status.set("No unsaved changes")
+            return True
+        try:
+            self.encoding = write_source(path, source, self.newline, self.encoding == "utf-8-sig")
+        except (OSError, UnicodeError, SyntaxError, LookupError, ValueError) as error:
+            messagebox.showerror("Could not save file", str(error), parent=self.top)
+            return False
+        self.path = path
+        self.saved_source = source
+        self.dirty = False
+        self._update_document_label()
+        self.status.set("Saved")
+        return True
+
+    def close(self):
+        if self._confirm_discard():
+            self.top.destroy()
+
+    def _on_destroy(self, event):
+        if event.widget is self.top:
+            self._cancel_debounce()
+            for callback in (self.gutter_id, self.poll_id):
+                if callback is not None:
+                    self.top.after_cancel(callback)
+            self.executor.shutdown(wait=False, cancel_futures=True)
+
+
+w = None
+
+
+def create_Toplevel(root, *args, **kwargs):
+    """Open the analyzer as a child window of an existing Tk application."""
+    global w
+    w = tk.Toplevel(root)
+    window = Toplevel(w)
+    ILEDMMP_support.init(w, window, *args, **kwargs)
+    return w, window
+
+
+def destroy_Toplevel():
+    global w
+    if w is not None and w.winfo_exists():
+        w.destroy()
+    w = None
+
+
+def vp_start_gui(path=None):
+    root = tk.Tk()
+    window = Toplevel(root)
+    ILEDMMP_support.init(root, window)
+    if path is not None:
+        window.open_path(path)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=TITLE)
+    parser.add_argument("path", type=Path, nargs="?", help="Python source file to open")
+    vp_start_gui(parser.parse_args().path)

@@ -1,0 +1,2 @@
+# ILEDMMP uses the Python standard library and has no pip dependencies.
+# Install Python 3.10 or newer with Tcl/Tk (Tkinter) support.
