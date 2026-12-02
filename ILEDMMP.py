@@ -1,10 +1,14 @@
-import os
+import re
 import sys
 import tkinter as tk
 import tkinter.ttk as ttk
 import time
+import tokenize
 from collections import Counter
-from tkinter.filedialog import askopenfilename, re
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from tkinter import messagebox
+from tkinter.filedialog import askopenfilename
 
 import numpy as np
 
@@ -54,60 +58,49 @@ class Toplevel:
             [('selected', _compcolor), ('active',_ana2color)])
 
         top.geometry("1366x685+1+30")
-        top.title("Intelligent Logical Error Detection and Mitigation Model for Python")
+        window_title = "Intelligent Logical Error Detection and Mitigation Model for Python"
+        top.title(window_title)
         top.configure(background="#d9d9d9")
         top.configure(highlightbackground="#d9d9d9")
         top.configure(highlightcolor="black")
 
-        def newFile():
-            if os.path.exists("sentencesword"):
-                os.remove("sentencesword")
-            self.file = None
-            self.Entry1.delete(0, 'end')
-            self.Text1.delete(1.0, tk.END)
-            self.Text2.delete(1.0, tk.END)
-            self.Text3.delete(1.0, tk.END)
-            self.Text4.delete(1.0, tk.END)
-            self.Text5.delete(1.0, tk.END)
-            self.Text6.delete(1.0, tk.END)
-            self.Text7.delete(1.0, tk.END)
-            self.Text8.delete(1.0, tk.END)
-            self.Text9.delete(1.0, tk.END)
-            self.Text10.delete(1.0, tk.END)
+        code_file = Path("sentencesword")
+        self.file = None
 
+        def save_code(source):
+            temporary = None
+            try:
+                with NamedTemporaryFile(mode="w", encoding="utf-8", dir=code_file.parent, delete=False) as file:
+                    temporary = Path(file.name)
+                    file.write(source)
+                temporary.replace(code_file)
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+
+        def newFile():
+            deltextfile()
+            self.file = None
+            cleanfield()
+            top.title(window_title)
 
         def openFile():
-            if os.path.exists("sentencesword"):
-                os.remove("sentencesword")
-            self.Entry1.delete(0, 'end')
-            self.Text1.delete(1.0, tk.END)
-            self.Text2.delete(1.0, tk.END)
-            self.Text3.delete(1.0, tk.END)
-            self.Text4.delete(1.0, tk.END)
-            self.Text5.delete(1.0, tk.END)
-            self.Text6.delete(1.0, tk.END)
-            self.Text7.delete(1.0, tk.END)
-            self.Text8.delete(1.0, tk.END)
-            self.Text9.delete(1.0, tk.END)
-            self.Text10.delete(1.0, tk.END)
-            self.file = askopenfilename(defaultextension=".py", filetypes=[("Python", "*.py")])
-            if self.file == "":
+            filename = askopenfilename(parent=top, defaultextension=".py", filetypes=[("Python", "*.py")])
+            if not filename:
+                return
 
-                # no file to open
-                self.file = None
-            else:
+            try:
+                with tokenize.open(filename) as file:
+                    source = file.read()
+                save_code(source + "\n")
+            except (OSError, SyntaxError, UnicodeError) as error:
+                messagebox.showerror("Could not open Python file", str(error), parent=top)
+                return
 
-                # Try to open the file
-                # set the window title
-                top.title("Intelligent Logical Error Detection and Mitigation Model for Python - " + os.path.basename(
-                    self.file))
-                self.Text1.delete(1.0, tk.END)
-                file = open(self.file, "r")
-                self.Text1.insert(1.0, file.read())
-                file.close()
-                with open("sentencesword", "w") as stword:
-                    stword.write(self.Text1.get(1.0,tk.END))
-                    stword.close()
+            cleanfield()
+            self.file = filename
+            top.title(f"{window_title} - {Path(filename).name}")
+            self.Text1.insert(1.0, source)
 
         def popup(event):
             menu.post(event.x_root, event.y_root)
@@ -130,49 +123,41 @@ class Toplevel:
             self.Text10.delete(1.0, tk.END)
 
         def deltextfile():
-            os.remove("sentencesword")
+            code_file.unlink(missing_ok=True)
 
-        def keyboardkeypressed(key):
-            with open("sentencesword", "w") as stwrd:
-                stwrd.write(self.Text1.get(1.0,tk.END))
-                stwrd.close()
-            x = key.char
-            if ord(x) == 13:
-                    with open("sentencesword", "a") as stword:
-                        stword.write(self.Entry1.get())
-                        stword.close()
-                        self.Entry1.delete(0,'end')
-                        corretext()
-        totime =""
-        def corretext():
+        def submit_line(_event):
+            source = self.Text1.get(1.0, tk.END) + self.Entry1.get()
+            try:
+                save_code(source)
+            except (OSError, UnicodeError) as error:
+                messagebox.showerror("Could not save the current code", str(error), parent=top)
+                return "break"
+            self.Entry1.delete(0, 'end')
+            corretext(source)
+            return "break"
+
+        def corretext(source):
             totime = time.time()
-            with open("sentencesword") as infile, open("sentenceswor", 'w') as outfile:
-                for line in infile:
-                    if not line.strip(): continue  # skip the empty line
-                    outfile.write(line)
-            with open("sentenceswor", "r") as stwrd:
-                self.Text1.delete(1.0, tk.END)
-                stwrd = stwrd.read()
-                self.Text1.insert(1.0,stwrd)
-                x = self.Text1.get(1.0, tk.END)
-                removeunvariable()
-                variable()
-                if len(self.Text2.get("1.0", tk.END)) == 1:
-                    self.Text3.delete(1.0,tk.END)
-                duplicate()
-                if "[" and "]" and "(" and ")" and "print" and "while" in x:
-                    self.Text6.delete(1.0,tk.END)
-                if "/" in x:
-                    findingsha()
-                if len(self.Text2.get("1.0", tk.END)) == 1:
-                    removingelement()
-                for line in x:
-                    if "[" and "]" in line:
-                        indexarray()
-                reassigning()
-                if "+=" in x or "-=" in x:
-                    infinityloop()
-                    comparingword()
+            source = "".join(line for line in source.splitlines(keepends=True) if line.strip())
+            self.Text1.delete(1.0, tk.END)
+            self.Text1.insert(1.0, source)
+            removeunvariable()
+            variable()
+            if len(self.Text2.get("1.0", tk.END)) == 1:
+                self.Text3.delete(1.0, tk.END)
+            duplicate()
+            if all(token in source for token in ("[", "]", "(", ")", "print", "while")):
+                self.Text6.delete(1.0, tk.END)
+            if "/" in source:
+                findingsha()
+            if len(self.Text2.get("1.0", tk.END)) == 1:
+                removingelement()
+            if "[" in source and "]" in source:
+                indexarray()
+            reassigning()
+            if "+=" in source or "-=" in source:
+                infinityloop()
+                comparingword()
             print("Total Time Cycle = " + str(time.time() - totime))
 
 
@@ -1008,8 +993,8 @@ class Toplevel:
                         self.Text2.insert(1.0, single[i-1]+" \n")
             print("Unused Varible Detection Time = "+str(time.time()-vartime))
 
-        astime = 0
         def reassigning():
+            astime = time.perf_counter()
             x = self.Text1.get(1.0, tk.END)
             with open("mainfilex", "w") as maf:
                 maf.write(x)
@@ -1102,7 +1087,7 @@ class Toplevel:
                             msssg = ("Variable Value is Reassigned without Operation applying between " + x + " and " + y + ".\n")
                             self.Text8.insert(1.0, msssg)
                         f += 1
-            print("Reassigning Value Time = "+str(time.time()-astime))
+            print("Reassigning Value Time = "+str(time.perf_counter()-astime))
 
         duptime = ''
 
@@ -1137,43 +1122,19 @@ class Toplevel:
                     if not line.strip(): continue  # skip the empty line
                     outfile.write(line)
             with open("indexing", "r") as ind:
-                x = ind.read().splitlines()
-                for line in x:
-                    if "print" in line:
-                        y = line
+                lines = ind.read().splitlines()
 
-            y = ""
-            with open("indexing", "r") as ind:
-                x = ind.read().splitlines()
-                for line in x:
-                    if "=" in line:
-                        y = line
-            with open("digit", "w") as dig:
-                dig.write(y)
-                dig.close()
+            assignment = next((line for line in reversed(lines) if "=" in line and "[" in line), "")
+            print_line = next((line for line in reversed(lines) if "print" in line and "[" in line), "")
+            indices = re.findall(r'-?\d+', print_line)
+            if not assignment or len(indices) != 1:
+                return
 
-            with open("digit", "r") as digx:
-                gd = digx.read().replace("[", ' ').replace(",", ' ').replace("]", ' ')
-                result = [int(d) for d in re.findall(r'-?\d+', gd)]
-                arrass = np.asarray(result)
-                val = len(arrass) - 1
-
-            with open("indexing", "r") as indxx:
-                dd = indxx.read().splitlines()
-            for line in dd:
-                if "print" in line:
-                    result = [int(d) for d in re.findall(r'-?\d+', line)]
-                    vbn = str(result)
-            with open("pridigit", "w") as pri:
-                pri.write(vbn)
-                pri.close()
-
-            with open("pridigit", "r") as prii:
-                vbnh = prii.read().replace("[", " ").replace("]", " ")
-                res = int(vbnh)
-                val2 = val+1
-                res2 = -val2
-                stringaper = str(res)
+            values = re.findall(r'-?\d+', assignment.split("=", 1)[1])
+            val = len(values) - 1
+            res = int(indices[0])
+            res2 = -len(values)
+            stringaper = str(res)
             if "-" in stringaper:
                 if res < res2:
                     msg = ("Reverse index Higher appeared than Range. " + "\n")
@@ -2421,7 +2382,7 @@ class Toplevel:
         self.Label2.configure(foreground="#000000")
         self.Label2.configure(highlightbackground="#d9d9d9")
         self.Label2.configure(highlightcolor="black")
-        self.Label2.configure(text='''Duplicate \ Unbeneficial line(s) :''')
+        self.Label2.configure(text=r'''Duplicate \ Unbeneficial line(s) :''')
 
         self.Label3 = tk.Label(top)
         self.Label3.place(relx=0.362, rely=0.299, height=21, width=434)
@@ -2505,7 +2466,8 @@ class Toplevel:
         self.Entry1.configure(selectbackground="#c4c4c4")
         self.Entry1.configure(selectforeground="black")
         self.Entry1.configure(width=474)
-        self.Entry1.bind("<Key>",keyboardkeypressed)
+        self.Entry1.bind("<Return>", submit_line)
+        self.Entry1.bind("<KP_Enter>", submit_line)
 
         self.Label9 = tk.Label(top)
         self.Label9.place(relx=0.007, rely=0.0, height=21, width=474)
@@ -2562,7 +2524,7 @@ class Toplevel:
         self.Text10.configure(width=474) #474
         self.Text10.configure(wrap="word")
 
-        menu = tk.Menu(root, tearoff=0)
+        menu = tk.Menu(top, tearoff=0)
         menu.add_command(label="Clean Results Field(s) ", command=cleanfield)
         menu.add_command(label="Delete Existing Code File", command=deltextfile)
         menu.add_command(label="Clean Results Field(s) and Delete Code File", command=twdel)
